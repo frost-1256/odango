@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod appearance;
+pub mod keys;
 pub mod themes;
 mod watch;
 pub use watch::watch;
@@ -105,6 +106,10 @@ pub struct Config {
     pub scroll_lines: usize,
     /// Blink the cursor even when the application does not ask for it.
     pub cursor_blink: bool,
+    /// Ask before closing a pane or the window while a program other than
+    /// the shell is running in it.
+    pub confirm_close: bool,
+    pub keys: keys::Keybindings,
 }
 
 impl Default for Config {
@@ -118,6 +123,8 @@ impl Default for Config {
             shell: None,
             scroll_lines: 3,
             cursor_blink: false,
+            confirm_close: true,
+            keys: keys::Keybindings::default(),
         }
     }
 }
@@ -209,6 +216,11 @@ impl Config {
                     &mut w,
                 ),
                 "cursor_blink" => set(&mut c.cursor_blink, value.as_bool(), key, &mut w),
+                "confirm_close" => set(&mut c.confirm_close, value.as_bool(), key, &mut w),
+                "keys" => match value.as_table() {
+                    Some(t) => c.keys.parse(t, &mut w),
+                    None => w.push("`keys` must be a table".into()),
+                },
                 "colors" => match value.as_table() {
                     Some(t) => {
                         c.palette.parse(t, &mut w);

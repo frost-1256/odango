@@ -1,4 +1,4 @@
-//! odango 🍡 — frontend: window, input, drawing.
+//! odango 🍡 — frontend: window, tabs, input, drawing.
 
 mod clipboard;
 mod clipboard_x11;
@@ -7,6 +7,7 @@ mod input;
 
 use std::error::Error;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use glutin::api::egl::context::PossiblyCurrentContext;
@@ -14,11 +15,13 @@ use glutin::api::egl::surface::Surface;
 use glutin::context::NotCurrentGlContext;
 use glutin::display::GlDisplay;
 use glutin::surface::{GlSurface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use odango_config::Config;
+use odango_config::keys::{Action, Dir as KeyDir, KeyCombo};
+use odango_config::{Config, Rgb};
 use odango_font::FontSet;
+use odango_mux::layout::{Direction, Rect, Split, Tab, TabId};
 use odango_mux::{Mux, MuxEvent, Pane, PaneId, PaneSize};
-use odango_render::{Frame, Renderer};
-use odango_term::{COLOR_COUNT, MouseMode, SelectionKind};
+use odango_render::{Label, PaneView, Renderer, Scene};
+use odango_term::{COLOR_COUNT, MouseMode, SelectionKind, Term};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -35,6 +38,33 @@ const MULTI_CLICK: Duration = Duration::from_millis(400);
 /// Longest time drawing is held back for synchronized output (mode 2026).
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// Logical width of a tab in the tab bar.
+const TAB_WIDTH: f32 = 150.0;
+/// Divider moved by one keyboard resize step, in logical pixels.
+const RESIZE_STEP: f32 = 20.0;
+
+/// What a close confirmation would close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTarget {
+    Pane(PaneId),
+    Window,
+}
+
+/// "A program is still running; close anyway?"
+struct Confirm {
+    target: CloseTarget,
+    message: String,
+}
+
+/// Names of the programs in `jobs` for a confirmation message.
+fn running_message(what: &str, jobs: &[String]) -> String {
+    let names = match jobs {
+        [] => String::new(),
+        [one] => format!("\u{201c}{one}\u{201d} is"),
+        [one, rest @ ..] => format!("\u{201c}{one}\u{201d} and {} more are", rest.len()),
+    };
+    format!("Close {what}? {names} still running.")
+}
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
@@ -74,7 +104,10 @@ struct Gfx {
     window: Window,
     fonts: FontSet,
     mux: Mux,
-    pane_id: PaneId,
+    /// Tabs in tab-bar order; each owns a tree of panes.
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    next_tab_id: TabId,
     clipboard: clipboard::Clipboard,
     modifiers: ModifiersState,
     focused: bool,
@@ -94,13 +127,35 @@ struct Gfx {
     blink_on: bool,
     blink_at: Instant,
     first_frame: bool,
+    /// Pane areas in the active tab (from [`Gfx::relayout`]).
+    visible: Vec<(PaneId, Rect)>,
+    /// Gaps between panes: drawn as dividers, dragged with the mouse.
+    gaps: Vec<Rect>,
+    /// Where panes go: the window minus padding and the tab bar.
+    content: Rect,
+    /// Width of a divider, in pixels.
+    gap: f32,
+    /// Tab bar strip (zero height with a single tab).
+    tab_bar: Rect,
+    /// Clickable area of each tab.
+    tab_rects: Vec<Rect>,
+    /// Last window title set, to avoid setting it every frame.
+    title: String,
+    /// Last IME cursor area; the compositor is only told when it moves.
+    ime_area: Option<(f32, f32, u32, u32)>,
+    /// A close waiting for the user's answer.
+    confirm: Option<Confirm>,
+    /// The user confirmed closing the window.
+    quit: bool,
 }
 
 #[derive(Default)]
 struct MouseState {
     /// Pointer position in window pixels.
     pos: (f64, f64),
-    /// Cell under the pointer, last reported or selected.
+    /// Pane under the pointer.
+    pane: Option<PaneId>,
+    /// Cell under the pointer in `pane`, last reported or selected.
     cell: (usize, usize),
     /// Buttons held, as reported to the application.
     held: Option<MouseButton>,
@@ -109,6 +164,8 @@ struct MouseState {
     /// A single click waits for movement before it starts a selection.
     press_point: Option<odango_term::Point>,
     last_click: Option<(Instant, (usize, usize), u8)>,
+    /// Divider index being dragged.
+    dragging: Option<usize>,
 }
 
 impl App {
@@ -158,6 +215,7 @@ impl App {
             None => mux.spawn_pane(
                 self.config.shell.as_deref().map(std::ffi::OsStr::new),
                 pane_size,
+                None,
             )?,
         };
         if let Some(pane) = mux.pane(pane_id) {
@@ -200,14 +258,16 @@ impl App {
         if self.trace_startup {
             eprintln!("[odango] font: {}", fonts.primary_path().display());
         }
-        Ok(Gfx {
+        let mut gfx = Gfx {
             renderer,
             surface,
             context,
             window,
             fonts,
             mux,
-            pane_id,
+            tabs: vec![Tab::new(1, pane_id)],
+            active_tab: 0,
+            next_tab_id: 2,
             clipboard,
             modifiers: ModifiersState::empty(),
             focused: true,
@@ -221,7 +281,19 @@ impl App {
             blink_on: true,
             blink_at: Instant::now(),
             first_frame: true,
-        })
+            visible: Vec::new(),
+            gaps: Vec::new(),
+            content: Rect::default(),
+            gap: 1.0,
+            tab_bar: Rect::default(),
+            confirm: None,
+            quit: false,
+            tab_rects: Vec::new(),
+            title: String::new(),
+            ime_area: None,
+        };
+        gfx.relayout();
+        Ok(gfx)
     }
 }
 
@@ -233,6 +305,17 @@ fn grid_size(size: PhysicalSize<u32>, fonts: &FontSet, padding: f32) -> PaneSize
     PaneSize {
         cols: ((usable_w / m.width as f32) as u16).max(2),
         rows: ((usable_h / m.height as f32) as u16).max(1),
+        cell_width: m.width as u16,
+        cell_height: m.height as u16,
+    }
+}
+
+/// How many cells fit in a pane's area.
+fn grid_in(area: Rect, fonts: &FontSet) -> PaneSize {
+    let m = fonts.metrics();
+    PaneSize {
+        cols: ((area.w / m.width as f32) as u16).max(2),
+        rows: ((area.h / m.height as f32) as u16).max(1),
         cell_width: m.width as u16,
         cell_height: m.height as u16,
     }
@@ -262,23 +345,175 @@ fn mods_of(m: ModifiersState) -> Mods {
     }
 }
 
+/// Blend `a` towards `b`.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// The config name of a key, without modifiers (`tab`, `pageup`, `f12`, `t`).
+fn key_name(key: &Key) -> Option<String> {
+    match key {
+        Key::Character(s) => {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Some(if c == ' ' {
+                "space".into()
+            } else {
+                c.to_lowercase().to_string()
+            })
+        }
+        Key::Named(named) => {
+            let name = match named {
+                NamedKey::Tab => "tab",
+                NamedKey::Enter => "enter",
+                NamedKey::Escape => "escape",
+                NamedKey::Backspace => "backspace",
+                NamedKey::Insert => "insert",
+                NamedKey::Delete => "delete",
+                NamedKey::Home => "home",
+                NamedKey::End => "end",
+                NamedKey::PageUp => "pageup",
+                NamedKey::PageDown => "pagedown",
+                NamedKey::ArrowLeft => "left",
+                NamedKey::ArrowRight => "right",
+                NamedKey::ArrowUp => "up",
+                NamedKey::ArrowDown => "down",
+                NamedKey::Space => "space",
+                // `F1`..`F24`: the debug name is already the config name.
+                NamedKey::F1
+                | NamedKey::F2
+                | NamedKey::F3
+                | NamedKey::F4
+                | NamedKey::F5
+                | NamedKey::F6
+                | NamedKey::F7
+                | NamedKey::F8
+                | NamedKey::F9
+                | NamedKey::F10
+                | NamedKey::F11
+                | NamedKey::F12
+                | NamedKey::F13
+                | NamedKey::F14
+                | NamedKey::F15
+                | NamedKey::F16
+                | NamedKey::F17
+                | NamedKey::F18
+                | NamedKey::F19
+                | NamedKey::F20
+                | NamedKey::F21
+                | NamedKey::F22
+                | NamedKey::F23
+                | NamedKey::F24 => return Some(format!("{named:?}").to_lowercase()),
+                _ => return None,
+            };
+            Some(name.into())
+        }
+        _ => None,
+    }
+}
+
+/// The configured action bound to a key event.
+fn key_action(
+    event: &winit::event::KeyEvent,
+    mods: Mods,
+    keys: &odango_config::keys::Keybindings,
+) -> Option<Action> {
+    let key = key_name(&event.key_without_modifiers())?;
+    // Symbols (`=`, `-`, `+`) are reached with Shift on most layouts; a
+    // binding like `ctrl+=` should work there too.
+    let symbolic = key.chars().count() == 1
+        && !key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == ' ');
+    keys.lookup(&KeyCombo {
+        ctrl: mods.ctrl,
+        shift: mods.shift && !symbolic,
+        alt: mods.alt,
+        logo: mods.logo,
+        key,
+    })
+}
+
 impl Gfx {
-    /// `None` once the pane's shell has exited (the app is closing, but
-    /// window events can still arrive).
-    fn pane(&self) -> Option<&Pane> {
-        self.mux.pane(self.pane_id)
+    /// The tab that is on screen.
+    fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn active_id(&self) -> Option<PaneId> {
+        self.tab().map(Tab::active)
+    }
+
+    /// The focused pane. `None` once its shell has exited (the app is
+    /// closing, but window events can still arrive).
+    fn active(&self) -> Option<&Pane> {
+        self.mux.pane(self.active_id()?)
+    }
+
+    /// Compute the pane areas and resize their terminals.
+    fn relayout(&mut self) {
+        let size = self.window.inner_size();
+        let scale = self.window.scale_factor() as f32;
+        let m = self.fonts.metrics();
+        let (cw, ch) = (m.width as f32, m.height as f32);
+        let pad = self.padding;
+        self.gap = (3.0 * scale).round().max(1.0);
+        let show_tabs = self.tabs.len() > 1;
+        let tab_h = if show_tabs {
+            (ch + 8.0 * scale).round()
+        } else {
+            0.0
+        };
+        self.tab_bar = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: size.width as f32,
+            h: tab_h,
+        };
+        self.tab_rects.clear();
+        if show_tabs {
+            let tab_w = (TAB_WIDTH * scale).round().max(40.0);
+            for i in 0..self.tabs.len() {
+                let x = pad + i as f32 * tab_w;
+                self.tab_rects.push(Rect {
+                    x,
+                    y: 0.0,
+                    w: tab_w.min((size.width as f32 - x).max(0.0)),
+                    h: tab_h,
+                });
+            }
+        }
+        self.content = Rect {
+            x: pad,
+            y: pad + tab_h,
+            w: (size.width as f32 - 2.0 * pad).max(cw),
+            h: (size.height as f32 - 2.0 * pad - tab_h).max(ch),
+        };
+        let (panes, gaps) = match self.tab() {
+            Some(tab) => tab.layout(self.content, self.gap),
+            None => (Vec::new(), Vec::new()),
+        };
+        self.visible = panes;
+        self.gaps = gaps;
+        for &(id, area) in &self.visible {
+            if let Some(pane) = self.mux.pane(id) {
+                pane.resize(grid_in(area, &self.fonts));
+            }
+        }
     }
 
     fn redraw(&mut self, config: &Config, started: Instant, trace: bool) {
-        let (title, cursor, bell, clipboard) = {
-            // The pane is gone once its shell has exited; the app is closing.
-            let Some(pane) = self.mux.pane(self.pane_id) else {
-                return;
-            };
-            let mut term = pane.lock_term();
-            // Synchronized output: keep showing the last frame until the
-            // application finishes its update (or takes too long).
-            if term.modes().synchronized && !self.first_frame {
+        // Synchronized output: keep showing the last frame until the
+        // application finishes its update (or takes too long).
+        {
+            let Some(pane) = self.active() else { return };
+            let synchronized = pane.lock_term().modes().synchronized;
+            if synchronized && !self.first_frame {
                 let since = *self.sync_since.get_or_insert_with(Instant::now);
                 if since.elapsed() < SYNC_TIMEOUT {
                     return;
@@ -286,46 +521,197 @@ impl Gfx {
             } else {
                 self.sync_since = None;
             }
-            let frame = Frame {
-                padding: self.padding,
-                focused: self.focused,
-                cursor_blink_on: self.blink_on,
-                preedit: self.preedit.as_deref(),
-            };
-            self.renderer
-                .prepare(&term, &mut self.fonts, config, &frame);
-            term.clear_dirty();
-            (
-                term.take_title(),
-                (term.cursor().x, term.cursor().y),
-                term.take_bell(),
-                term.take_clipboard_requests(),
-            )
-        };
+        }
+
+        // Tab labels: the pane's title, else its directory.
+        let mut tab_titles = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let title = self.mux.pane(tab.active()).and_then(|pane| {
+                let title = pane
+                    .lock_term()
+                    .title()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                title.or_else(|| {
+                    pane.cwd()
+                        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                })
+            });
+            tab_titles.push(title.unwrap_or_else(|| "odango".into()));
+        }
+        let window_title = tab_titles
+            .get(self.active_tab)
+            .cloned()
+            .unwrap_or_else(|| "odango".into());
+
+        let scale = self.window.scale_factor() as f32;
+        let ch = self.fonts.metrics().height as f32;
+        let mut clipboard_requests = Vec::new();
+        let mut bell = false;
+        let mut cursor_area = None;
+        {
+            let Gfx {
+                mux,
+                renderer,
+                fonts,
+                visible,
+                gaps,
+                tab_bar,
+                tab_rects,
+                tabs,
+                active_tab,
+                focused,
+                blink_on,
+                preedit,
+                confirm,
+                content,
+                ..
+            } = self;
+            let tab_bar = *tab_bar;
+            let active_id = tabs.get(*active_tab).map(Tab::active);
+            let palette = &config.palette;
+            let mut scene = Scene::default();
+            if tab_bar.h > 0.0 {
+                scene.rects.push((
+                    [0.0, 0.0, tab_bar.w, tab_bar.h],
+                    mix(palette.background, palette.foreground, 0.04),
+                ));
+                for (i, r) in tab_rects.iter().enumerate() {
+                    let active = Some(i) == Some(*active_tab);
+                    if active {
+                        scene.rects.push((
+                            [r.x, r.y, r.w, r.h],
+                            mix(palette.background, palette.foreground, 0.12),
+                        ));
+                    }
+                    scene.labels.push(Label {
+                        x: r.x + 10.0 * scale,
+                        y: r.y + (tab_bar.h - ch) / 2.0,
+                        text: tab_titles.get(i).cloned().unwrap_or_default(),
+                        color: if active {
+                            palette.foreground
+                        } else {
+                            mix(palette.foreground, palette.background, 0.45)
+                        },
+                        bold: active,
+                        max_x: r.x + r.w - 8.0 * scale,
+                    });
+                }
+            }
+            for g in gaps.iter() {
+                scene.rects.push((
+                    [g.x, g.y, g.w, g.h],
+                    mix(palette.background, palette.foreground, 0.16),
+                ));
+            }
+
+            let mut guards = Vec::with_capacity(visible.len());
+            for &(id, _) in visible.iter() {
+                if let Some(pane) = mux.pane(id) {
+                    guards.push((id, pane.lock_term()));
+                }
+            }
+            for (id, guard) in guards.iter_mut() {
+                let Some(area) = visible.iter().find(|(pid, _)| pid == id).map(|v| v.1) else {
+                    continue;
+                };
+                let term: &mut Term = guard;
+                bell |= term.take_bell();
+                clipboard_requests.append(&mut term.take_clipboard_requests());
+                let focused_pane = Some(*id) == active_id;
+                if focused_pane {
+                    let m = fonts.metrics();
+                    let cursor = term.cursor();
+                    cursor_area = Some((
+                        PhysicalPosition::new(
+                            area.x + cursor.x as f32 * m.width as f32,
+                            area.y + cursor.y as f32 * m.height as f32,
+                        ),
+                        PhysicalSize::new(m.width, m.height),
+                    ));
+                }
+                scene.panes.push(PaneView {
+                    term: &*term,
+                    x: area.x,
+                    y: area.y,
+                    width: area.w,
+                    height: area.h,
+                    focused: *focused && focused_pane,
+                    cursor_blink_on: *blink_on,
+                    preedit: if focused_pane {
+                        preedit.as_deref()
+                    } else {
+                        None
+                    },
+                });
+            }
+            if let Some(confirm) = confirm {
+                let area = match confirm.target {
+                    CloseTarget::Pane(id) => visible.iter().find(|v| v.0 == id).map(|v| v.1),
+                    CloseTarget::Window => None,
+                }
+                .unwrap_or(*content);
+                let cw = fonts.metrics().width as f32;
+                let hint = "y / Enter: close    n / Esc: cancel";
+                let text_w = confirm.message.chars().count().max(hint.chars().count()) as f32 * cw;
+                let pad = (12.0 * scale).round();
+                let border = scale.round().max(1.0);
+                let w = (text_w + 2.0 * pad).min(area.w);
+                let h = (2.0 * ch + 2.5 * pad).min(area.h);
+                let x = (area.x + (area.w - w) / 2.0).round();
+                let y = (area.y + (area.h - h) / 2.0).round();
+                scene.overlays.push(([x, y, w, h], palette.cursor));
+                scene.overlays.push((
+                    [x + border, y + border, w - 2.0 * border, h - 2.0 * border],
+                    mix(palette.background, palette.foreground, 0.08),
+                ));
+                scene.labels.push(Label {
+                    x: x + pad,
+                    y: y + pad,
+                    text: confirm.message.clone(),
+                    color: palette.foreground,
+                    bold: true,
+                    max_x: x + w - pad / 2.0,
+                });
+                scene.labels.push(Label {
+                    x: x + pad,
+                    y: y + pad * 1.5 + ch,
+                    text: hint.into(),
+                    color: mix(palette.foreground, palette.background, 0.4),
+                    bold: false,
+                    max_x: x + w - pad / 2.0,
+                });
+            }
+            renderer.prepare(&scene, fonts, config);
+            drop(scene);
+            for (_, mut guard) in guards {
+                guard.clear_dirty();
+            }
+        }
         if let Err(e) = self.renderer.render() {
             eprintln!("odango: shader link failed: {e}");
             std::process::exit(1);
         }
         let _ = self.surface.swap_buffers(&self.context);
 
-        if let Some(title) = title {
-            self.window.set_title(&title);
+        if self.title != window_title {
+            self.window.set_title(&window_title);
+            self.title = window_title;
         }
         if bell && !self.focused {
             self.window
                 .request_user_attention(Some(UserAttentionType::Informational));
         }
-        for req in clipboard {
+        for req in clipboard_requests {
             self.clipboard.store(req.primary, req.text);
         }
-        let m = self.fonts.metrics();
-        self.window.set_ime_cursor_area(
-            PhysicalPosition::new(
-                self.padding + (cursor.0 as u32 * m.width) as f32,
-                self.padding + (cursor.1 as u32 * m.height) as f32,
-            ),
-            PhysicalSize::new(m.width, m.height),
-        );
+        if let Some((pos, size)) = cursor_area {
+            let area = (pos.x, pos.y, size.width, size.height);
+            if self.ime_area != Some(area) {
+                self.window.set_ime_cursor_area(pos, size);
+                self.ime_area = Some(area);
+            }
+        }
 
         if self.first_frame {
             self.first_frame = false;
@@ -338,6 +724,16 @@ impl Gfx {
         }
     }
 
+    /// Whether the active pane's cursor is blinking right now.
+    fn blinking(&self, config: &Config) -> bool {
+        self.focused
+            && self.preedit.is_none()
+            && self.active().is_some_and(|p| {
+                let m = p.lock_term().modes();
+                m.cursor_visible && (m.cursor_blink || config.cursor_blink)
+            })
+    }
+
     /// When the event loop must wake up next by itself (cursor blink,
     /// synchronized output timeout); `None` = sleep until an event.
     fn next_deadline(&mut self, config: &Config) -> Option<Instant> {
@@ -345,13 +741,7 @@ impl Gfx {
         if let Some(since) = self.sync_since {
             next = Some(since + SYNC_TIMEOUT);
         }
-        let blinking = self.focused
-            && self.preedit.is_none()
-            && self.pane().is_some_and(|p| {
-                let m = p.lock_term().modes();
-                m.cursor_visible && (m.cursor_blink || config.cursor_blink)
-            });
-        if blinking {
+        if self.blinking(config) {
             let at = self.blink_at + BLINK_INTERVAL;
             next = Some(next.map_or(at, |n: Instant| n.min(at)));
         } else {
@@ -395,11 +785,15 @@ impl Gfx {
             self.padding = (new.padding * self.window.scale_factor() as f32).round();
             self.resize(self.window.inner_size());
         }
-        if new.palette != old.palette
-            && let Some(pane) = self.pane()
-        {
-            pane.lock_term().set_default_colors(term_colors(new));
+        if new.palette != old.palette {
+            let colors = term_colors(new);
+            for id in self.mux.pane_ids().collect::<Vec<_>>() {
+                if let Some(pane) = self.mux.pane(id) {
+                    pane.lock_term().set_default_colors(colors);
+                }
+            }
         }
+        self.relayout();
         self.window.request_redraw();
     }
 
@@ -408,14 +802,12 @@ impl Gfx {
             self.surface.resize(&self.context, w, h);
         }
         self.renderer.resize(size.width, size.height);
-        if let Some(pane) = self.pane() {
-            pane.resize(grid_size(size, &self.fonts, self.padding));
-        }
+        self.relayout();
         self.window.request_redraw();
     }
 
     fn write_input(&mut self, bytes: &[u8]) {
-        if let Some(pane) = self.pane() {
+        if let Some(pane) = self.active() {
             pane.write(bytes);
             pane.lock_term().scroll_to_bottom();
         }
@@ -430,77 +822,287 @@ impl Gfx {
             return;
         }
         let bracketed = self
-            .pane()
+            .active()
             .is_some_and(|p| p.lock_term().modes().bracketed_paste);
         self.write_input(&input::paste_bytes(&text, bracketed));
     }
 
     fn copy_selection(&mut self, primary: bool) {
-        let text = self.pane().and_then(|p| p.lock_term().selection_text());
+        let text = self.active().and_then(|p| p.lock_term().selection_text());
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             self.clipboard.store(primary, text);
         }
     }
 
-    /// Handle a terminal shortcut; `true` if `event` was one.
-    fn shortcut(&mut self, event: &winit::event::KeyEvent, mods: Mods, config: &Config) -> bool {
-        let ctrl_shift = mods.ctrl && mods.shift && !mods.alt;
-        let unmodified = event.key_without_modifiers();
-        let char_key =
-            |c: &str| matches!(&unmodified, Key::Character(s) if s.eq_ignore_ascii_case(c));
-        if ctrl_shift && char_key("c") {
-            self.copy_selection(false);
-            return true;
-        }
-        if ctrl_shift && char_key("v") {
-            self.paste(false);
-            return true;
-        }
-        if mods.shift
-            && !mods.ctrl
-            && !mods.alt
-            && let Key::Named(NamedKey::Insert) = event.logical_key
+    /// Start a shell in `cwd` at (roughly) the current size.
+    fn spawn_pane(&mut self, config: &Config, cwd: Option<&Path>) -> Option<PaneId> {
+        let m = self.fonts.metrics();
+        let size = PaneSize {
+            cols: ((self.content.w / m.width as f32) as u16).max(2),
+            rows: ((self.content.h / m.height as f32) as u16).max(1),
+            cell_width: m.width as u16,
+            cell_height: m.height as u16,
+        };
+        match self
+            .mux
+            .spawn_pane(config.shell.as_deref().map(std::ffi::OsStr::new), size, cwd)
         {
-            self.paste(true);
-            return true;
-        }
-        if mods.ctrl && !mods.alt && !mods.shift {
-            if char_key("=") || char_key("+") {
-                self.set_font_size(self.font_size + 1.0);
-                return true;
+            Ok(id) => {
+                if let Some(pane) = self.mux.pane(id) {
+                    pane.lock_term().set_default_colors(term_colors(config));
+                }
+                Some(id)
             }
-            if char_key("-") {
-                self.set_font_size(self.font_size - 1.0);
-                return true;
-            }
-            if char_key("0") {
-                self.set_font_size(config.font_size);
-                return true;
+            Err(e) => {
+                eprintln!("odango: cannot start shell: {e}");
+                None
             }
         }
-        // Shift+PageUp/PageDown scroll the view.
-        if mods.shift
-            && !mods.ctrl
-            && let Key::Named(k @ (NamedKey::PageUp | NamedKey::PageDown)) = event.logical_key
-        {
-            if let Some(pane) = self.pane() {
-                let mut term = pane.lock_term();
-                let half = (term.rows() / 2).max(1) as isize;
-                term.scroll_display(if k == NamedKey::PageUp { half } else { -half });
+    }
+
+    fn new_tab(&mut self, config: &Config) {
+        let cwd = self.active().and_then(Pane::cwd);
+        let old = self.active_id();
+        let Some(id) = self.spawn_pane(config, cwd.as_deref()) else {
+            return;
+        };
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab::new(tab_id, id));
+        self.active_tab = self.tabs.len() - 1;
+        self.pane_focus_changed(old, Some(id));
+        self.relayout();
+        self.window.request_redraw();
+        self.reset_blink();
+    }
+
+    fn split(&mut self, config: &Config, split: Split) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let old = tab.active();
+        let cwd = self.mux.pane(old).and_then(Pane::cwd);
+        let Some(id) = self.spawn_pane(config, cwd.as_deref()) else {
+            return;
+        };
+        self.tabs[self.active_tab].split(split, id);
+        self.pane_focus_changed(Some(old), Some(id));
+        self.relayout();
+        self.window.request_redraw();
+        self.reset_blink();
+    }
+
+    fn close_pane(&mut self, config: &Config) {
+        let Some(id) = self.active_id() else { return };
+        let job = config
+            .confirm_close
+            .then(|| self.mux.pane(id).and_then(Pane::foreground_job))
+            .flatten();
+        match job {
+            Some(job) => self.ask(CloseTarget::Pane(id), running_message("this pane", &[job])),
+            None => {
+                self.pane_exited(id);
             }
+        }
+    }
+
+    /// The window's close button: asks first if programs are running.
+    fn close_window(&mut self, config: &Config) {
+        let jobs: Vec<String> = if config.confirm_close {
+            self.tabs
+                .iter()
+                .flat_map(|tab| tab.panes())
+                .filter_map(|id| self.mux.pane(id)?.foreground_job())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if jobs.is_empty() {
+            self.quit = true;
+        } else {
+            self.ask(CloseTarget::Window, running_message("the window", &jobs));
+        }
+    }
+
+    fn ask(&mut self, target: CloseTarget, message: String) {
+        self.confirm = Some(Confirm { target, message });
+        self.window.request_redraw();
+    }
+
+    /// Answer the pending confirmation.
+    fn answer(&mut self, yes: bool) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        self.window.request_redraw();
+        if yes {
+            match confirm.target {
+                CloseTarget::Pane(id) => {
+                    self.pane_exited(id);
+                }
+                CloseTarget::Window => self.quit = true,
+            }
+        }
+    }
+
+    /// A key press while a confirmation is shown: `y` / Enter (or the close
+    /// shortcut again) closes, modifier keys do nothing, anything else cancels.
+    fn confirm_key(&mut self, event: &winit::event::KeyEvent, config: &Config) {
+        use winit::keyboard::NamedKey;
+        let yes = match &event.logical_key {
+            Key::Named(
+                NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::AltGraph,
+            ) => return,
+            Key::Named(NamedKey::Enter) => true,
+            Key::Character(c) if c.eq_ignore_ascii_case("y") => true,
+            _ => {
+                key_action(event, mods_of(self.modifiers), &config.keys) == Some(Action::ClosePane)
+            }
+        };
+        self.answer(yes);
+    }
+
+    fn goto_tab(&mut self, index: usize) {
+        if index < self.tabs.len() && index != self.active_tab {
+            let old = self.active_id();
+            self.active_tab = index;
+            self.pane_focus_changed(old, self.active_id());
+            self.relayout();
             self.window.request_redraw();
-            return true;
+            self.reset_blink();
         }
-        false
+    }
+
+    fn step_tab(&mut self, delta: isize) {
+        let n = self.tabs.len();
+        if n < 2 {
+            return;
+        }
+        let index = (self.active_tab as isize + delta).rem_euclid(n as isize) as usize;
+        self.goto_tab(index);
+    }
+
+    fn move_tab(&mut self, delta: isize) {
+        let index = self.active_tab as isize + delta;
+        if index < 0 || index >= self.tabs.len() as isize {
+            return;
+        }
+        let index = index as usize;
+        self.tabs.swap(self.active_tab, index);
+        self.active_tab = index;
+        self.window.request_redraw();
+    }
+
+    fn focus_dir(&mut self, dir: KeyDir) {
+        let dir = match dir {
+            KeyDir::Left => Direction::Left,
+            KeyDir::Right => Direction::Right,
+            KeyDir::Up => Direction::Up,
+            KeyDir::Down => Direction::Down,
+        };
+        let (area, gap) = (self.content, self.gap);
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if let Some(next) = tab.neighbor(dir, area, gap) {
+            let old = tab.active();
+            tab.set_active(next);
+            self.pane_focus_changed(Some(old), Some(next));
+            self.relayout();
+            self.window.request_redraw();
+            self.reset_blink();
+        }
+    }
+
+    fn resize_dir(&mut self, dir: KeyDir) {
+        let dir = match dir {
+            KeyDir::Left => Direction::Left,
+            KeyDir::Right => Direction::Right,
+            KeyDir::Up => Direction::Up,
+            KeyDir::Down => Direction::Down,
+        };
+        let step = RESIZE_STEP * self.window.scale_factor() as f32;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.resize(dir, step, self.content, self.gap);
+        }
+        self.relayout();
+        self.window.request_redraw();
+    }
+
+    fn toggle_zoom(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.toggle_zoom();
+        }
+        self.relayout();
+        self.window.request_redraw();
+    }
+
+    fn scroll_page(&mut self, up: bool) {
+        if let Some(pane) = self.active() {
+            let mut term = pane.lock_term();
+            let half = (term.rows() / 2).max(1) as isize;
+            term.scroll_display(if up { half } else { -half });
+        }
+        self.window.request_redraw();
+    }
+
+    fn scroll_to_edge(&mut self, top: bool) {
+        if let Some(pane) = self.active() {
+            let mut term = pane.lock_term();
+            if top {
+                term.scroll_display(1 << 30);
+            } else {
+                term.scroll_to_bottom();
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    fn do_action(&mut self, action: Action, config: &Config) {
+        match action {
+            Action::Copy => self.copy_selection(false),
+            Action::Paste => self.paste(false),
+            Action::PastePrimary => self.paste(true),
+            Action::NewTab => self.new_tab(config),
+            Action::ClosePane => self.close_pane(config),
+            Action::NextTab => self.step_tab(1),
+            Action::PrevTab => self.step_tab(-1),
+            Action::GotoTab(n) => self.goto_tab((n - 1) as usize),
+            Action::MoveTabLeft => self.move_tab(-1),
+            Action::MoveTabRight => self.move_tab(1),
+            Action::SplitRight => self.split(config, Split::Columns),
+            Action::SplitDown => self.split(config, Split::Rows),
+            Action::Focus(dir) => self.focus_dir(dir),
+            Action::Resize(dir) => self.resize_dir(dir),
+            Action::ToggleZoom => self.toggle_zoom(),
+            Action::FontBigger => self.set_font_size(self.font_size + 1.0),
+            Action::FontSmaller => self.set_font_size(self.font_size - 1.0),
+            Action::FontReset => self.set_font_size(config.font_size),
+            Action::ScrollPageUp => self.scroll_page(true),
+            Action::ScrollPageDown => self.scroll_page(false),
+            Action::ScrollToTop => self.scroll_to_edge(true),
+            Action::ScrollToBottom => self.scroll_to_edge(false),
+        }
     }
 
     fn key(&mut self, event: &winit::event::KeyEvent, config: &Config) {
         let pressed = event.state == ElementState::Pressed;
         let mods = mods_of(self.modifiers);
+        if pressed && self.confirm.is_some() {
+            self.consumed_keys.push(event.physical_key);
+            self.confirm_key(event, config);
+            return;
+        }
         // Terminal shortcuts are never sent to the application, and neither
         // are their releases (kitty reports releases).
-        if pressed && self.shortcut(event, mods, config) {
+        if pressed && let Some(action) = key_action(event, mods, &config.keys) {
             self.consumed_keys.push(event.physical_key);
+            self.do_action(action, config);
             return;
         }
         if !pressed
@@ -513,7 +1115,7 @@ impl Gfx {
             return;
         }
 
-        let Some(pane) = self.pane() else { return };
+        let Some(pane) = self.active() else { return };
         let modes = pane.lock_term().modes();
         let key = KeyInput {
             logical: event.logical_key.clone(),
@@ -535,36 +1137,62 @@ impl Gfx {
         if let Some(bytes) = input::encode_key(&key, key_modes) {
             if pressed {
                 self.write_input(&bytes);
-            } else if let Some(pane) = self.pane() {
+            } else if let Some(pane) = self.active() {
                 // Releases (kitty protocol) don't scroll or reset the blink.
                 pane.write(&bytes);
             }
         }
     }
 
-    /// Window pixel position → cell (clamped to the grid).
-    fn cell_at(&self, (x, y): (f64, f64)) -> (usize, usize) {
-        let m = self.fonts.metrics();
-        let Some(pane) = self.pane() else {
-            return (0, 0);
+    /// The pane under a window position and the cell in it.
+    fn hit_test(&self, (x, y): (f64, f64)) -> Option<(PaneId, usize, usize)> {
+        let (id, area) = self
+            .visible
+            .iter()
+            .find(|(_, r)| r.contains(x as f32, y as f32))?;
+        let (cols, rows) = {
+            let term = self.mux.pane(*id)?.lock_term();
+            (term.cols(), term.rows())
         };
-        let term = pane.lock_term();
-        let col = ((x - self.padding as f64) / m.width as f64)
-            .floor()
-            .max(0.0) as usize;
-        let row = ((y - self.padding as f64) / m.height as f64)
-            .floor()
-            .max(0.0) as usize;
-        (col.min(term.cols() - 1), row.min(term.rows() - 1))
+        let m = self.fonts.metrics();
+        let col = (((x as f32 - area.x) / m.width as f32).floor()).max(0.0) as usize;
+        let row = (((y as f32 - area.y) / m.height as f32).floor()).max(0.0) as usize;
+        Some((*id, col.min(cols - 1), row.min(rows - 1)))
+    }
+
+    /// A cell in `pane`, clamped from outside its area (for dragging a
+    /// selection past the pane's edge).
+    fn cell_in(&self, pane: PaneId, (x, y): (f64, f64)) -> Option<(usize, usize)> {
+        let area = self.visible.iter().find(|(id, _)| *id == pane)?.1;
+        let (cols, rows) = {
+            let term = self.mux.pane(pane)?.lock_term();
+            (term.cols(), term.rows())
+        };
+        let m = self.fonts.metrics();
+        let x = (x as f32).clamp(area.x, area.x + area.w - 1.0);
+        let y = (y as f32).clamp(area.y, area.y + area.h - 1.0);
+        let col = (((x - area.x) / m.width as f32).floor()).max(0.0) as usize;
+        let row = (((y - area.y) / m.height as f32).floor()).max(0.0) as usize;
+        Some((col.min(cols - 1), row.min(rows - 1)))
     }
 
     /// Whether mouse events go to the application (Shift forces selection).
-    fn reporting_mouse(&self) -> Option<odango_term::Modes> {
-        let modes = self.pane()?.lock_term().modes();
-        (modes.mouse != MouseMode::Off && !self.modifiers.shift_key()).then_some(modes)
+    fn reporting_mouse(&self) -> Option<(PaneId, odango_term::Modes)> {
+        if self.modifiers.shift_key() {
+            return None;
+        }
+        let (id, _, _) = self.hit_test(self.mouse.pos)?;
+        let modes = self.mux.pane(id)?.lock_term().modes();
+        (modes.mouse != MouseMode::Off).then_some((id, modes))
     }
 
-    fn report_mouse(&self, button: MouseButton, action: MouseAction, modes: odango_term::Modes) {
+    fn report_mouse(
+        &self,
+        pane: PaneId,
+        button: MouseButton,
+        action: MouseAction,
+        modes: odango_term::Modes,
+    ) {
         if modes.mouse == MouseMode::X10 && action != MouseAction::Press {
             return;
         }
@@ -576,9 +1204,45 @@ impl Gfx {
             col,
             row,
             modes.mouse_encoding,
-        ) && let Some(pane) = self.pane()
+        ) && let Some(pane) = self.mux.pane(pane)
         {
             pane.write(&bytes);
+        }
+    }
+
+    /// Tell a pane its focus state (mode 1004), if it asked.
+    fn focus_event(&self, id: PaneId, focused: bool) {
+        if let Some(pane) = self.mux.pane(id)
+            && pane.lock_term().modes().focus_events
+        {
+            pane.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
+    /// Focus moved inside the window: the old pane gets focus-out and the
+    /// new one focus-in.
+    fn pane_focus_changed(&mut self, old: Option<PaneId>, new: Option<PaneId>) {
+        if !self.focused || old == new {
+            return;
+        }
+        if let Some(old) = old {
+            self.focus_event(old, false);
+        }
+        if let Some(new) = new {
+            self.focus_event(new, true);
+        }
+    }
+
+    fn focus_pane(&mut self, id: PaneId) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let old = tab.active();
+        if old != id && tab.contains(id) {
+            tab.set_active(id);
+            self.pane_focus_changed(Some(old), Some(id));
+            self.relayout();
+            self.window.request_redraw();
         }
     }
 
@@ -590,9 +1254,43 @@ impl Gfx {
             _ => return,
         };
         let pressed = state == ElementState::Pressed;
-        self.mouse.cell = self.cell_at(self.mouse.pos);
+        let (x, y) = self.mouse.pos;
+        if pressed && self.confirm.is_some() {
+            self.answer(false);
+            return;
+        }
 
-        if let Some(modes) = self.reporting_mouse() {
+        if pressed {
+            if let Some(i) = self
+                .gaps
+                .iter()
+                .position(|g| g.contains(x as f32, y as f32))
+            {
+                self.mouse.dragging = Some(i);
+                return;
+            }
+            if self.tab_bar.h > 0.0 && (y as f32) < self.tab_bar.h {
+                if let Some(i) = self
+                    .tab_rects
+                    .iter()
+                    .position(|r| r.contains(x as f32, y as f32))
+                {
+                    self.goto_tab(i);
+                }
+                return;
+            }
+        } else if self.mouse.dragging.take().is_some() {
+            return;
+        }
+
+        let Some((id, col, row)) = self.hit_test(self.mouse.pos) else {
+            return;
+        };
+        self.mouse.pane = Some(id);
+        self.mouse.cell = (col, row);
+        self.focus_pane(id);
+
+        if let Some((target, modes)) = self.reporting_mouse() {
             let action = if pressed {
                 self.mouse.held = Some(button);
                 MouseAction::Press
@@ -600,7 +1298,7 @@ impl Gfx {
                 self.mouse.held = None;
                 MouseAction::Release
             };
-            self.report_mouse(button, action, modes);
+            self.report_mouse(target, button, action, modes);
             return;
         }
 
@@ -627,7 +1325,8 @@ impl Gfx {
         self.mouse.last_click = Some((now, cell, count));
         self.mouse.selecting = true;
         let block = self.modifiers.control_key();
-        let Some(pane) = self.mux.pane(self.pane_id) else {
+        let Some(id) = self.active_id() else { return };
+        let Some(pane) = self.mux.pane(id) else {
             return;
         };
         let mut term = pane.lock_term();
@@ -650,21 +1349,50 @@ impl Gfx {
 
     fn mouse_moved(&mut self, pos: (f64, f64)) {
         self.mouse.pos = pos;
-        let cell = self.cell_at(pos);
-        let moved = cell != self.mouse.cell;
-        self.mouse.cell = cell;
+        if let Some(i) = self.mouse.dragging {
+            let (area, gap) = (self.content, self.gap);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.drag_divider(i, pos.0 as f32, pos.1 as f32, area, gap);
+            }
+            self.relayout();
+            self.window.request_redraw();
+            return;
+        }
+        if let Some(g) = self
+            .gaps
+            .iter()
+            .find(|g| g.contains(pos.0 as f32, pos.1 as f32))
+        {
+            let icon = if g.w <= g.h {
+                CursorIcon::RowResize
+            } else {
+                CursorIcon::ColResize
+            };
+            self.window.set_cursor(icon);
+        } else {
+            self.window.set_cursor(CursorIcon::Text);
+        }
+
+        let Some((id, col, row)) = self.hit_test(pos) else {
+            self.mouse.pane = None;
+            return;
+        };
+        let moved = self.mouse.pane != Some(id) || self.mouse.cell != (col, row);
+        self.mouse.pane = Some(id);
+        self.mouse.cell = (col, row);
         if !moved {
             return;
         }
-        if let Some(modes) = self.reporting_mouse() {
+        if let Some((target, modes)) = self.reporting_mouse() {
             match (modes.mouse, self.mouse.held) {
                 (MouseMode::Motion, held) => self.report_mouse(
+                    target,
                     held.unwrap_or(MouseButton::None),
                     MouseAction::Motion,
                     modes,
                 ),
                 (MouseMode::Drag, Some(held)) => {
-                    self.report_mouse(held, MouseAction::Motion, modes)
+                    self.report_mouse(target, held, MouseAction::Motion, modes)
                 }
                 _ => {}
             }
@@ -673,11 +1401,15 @@ impl Gfx {
         if !self.mouse.selecting {
             return;
         }
-        let Some(pane) = self.mux.pane(self.pane_id) else {
+        let Some(id) = self.active_id() else { return };
+        let Some((col, row)) = self.cell_in(id, pos) else {
+            return;
+        };
+        let Some(pane) = self.mux.pane(id) else {
             return;
         };
         let mut term = pane.lock_term();
-        let point = term.viewport_point(cell.0, cell.1);
+        let point = term.viewport_point(col, row);
         if let Some(start) = self.mouse.press_point.take() {
             term.start_selection(SelectionKind::Simple, start);
         }
@@ -693,18 +1425,24 @@ impl Gfx {
             return;
         }
         self.scroll_accum -= whole as f64;
-        if let Some(modes) = self.reporting_mouse() {
+        if let Some((target, modes)) = self.reporting_mouse() {
             let button = if whole > 0 {
                 MouseButton::WheelUp
             } else {
                 MouseButton::WheelDown
             };
             for _ in 0..whole.unsigned_abs() {
-                self.report_mouse(button, MouseAction::Press, modes);
+                self.report_mouse(target, button, MouseAction::Press, modes);
             }
             return;
         }
-        let Some(pane) = self.pane() else { return };
+        let target = self
+            .hit_test(self.mouse.pos)
+            .map(|(id, _, _)| id)
+            .or_else(|| self.active_id());
+        let Some(pane) = target.and_then(|id| self.mux.pane(id)) else {
+            return;
+        };
         let (alt, app_cursor) = {
             let term = pane.lock_term();
             (term.modes().alt_screen, term.modes().app_cursor)
@@ -725,6 +1463,39 @@ impl Gfx {
                 .scroll_display(whole * config.scroll_lines as isize);
             self.window.request_redraw();
         }
+    }
+
+    /// A pane's shell exited: drop it, and its tab when it was the last one.
+    /// Returns true when nothing is left.
+    fn pane_exited(&mut self, id: PaneId) -> bool {
+        if self
+            .confirm
+            .as_ref()
+            .is_some_and(|c| c.target == CloseTarget::Pane(id))
+        {
+            self.confirm = None;
+        }
+        self.mux.remove_pane(id);
+        let Some(index) = self.tabs.iter().position(|tab| tab.contains(id)) else {
+            return self.tabs.is_empty();
+        };
+        let was_active = index == self.active_tab;
+        let was_focused = was_active && self.tabs[index].active() == id;
+        let empty = self.tabs[index].remove(id);
+        if empty {
+            self.tabs.remove(index);
+            if was_active {
+                self.active_tab = index.min(self.tabs.len().saturating_sub(1));
+            } else if index < self.active_tab {
+                self.active_tab -= 1;
+            }
+        }
+        if was_focused {
+            self.pane_focus_changed(None, self.active_id());
+        }
+        self.relayout();
+        self.window.request_redraw();
+        self.tabs.is_empty()
     }
 }
 
@@ -752,8 +1523,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Mux(MuxEvent::Wakeup(_)) => gfx.window.request_redraw(),
             UserEvent::Mux(MuxEvent::Exited(id)) => {
-                gfx.mux.remove_pane(id);
-                if gfx.mux.is_empty() {
+                if gfx.pane_exited(id) {
                     event_loop.exit();
                 }
             }
@@ -790,7 +1560,12 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(gfx) = &mut self.gfx else { return };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                gfx.close_window(&self.config);
+                if gfx.quit {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 gfx.redraw(&self.config, self.started, self.trace_startup)
             }
@@ -801,7 +1576,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 gfx.focused = focused;
-                if let Some(pane) = gfx.pane()
+                if let Some(pane) = gfx.active()
                     && pane.lock_term().modes().focus_events
                 {
                     pane.write(if focused { b"\x1b[I" } else { b"\x1b[O" });
@@ -812,11 +1587,20 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => gfx.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => gfx.key(&event, &self.config),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                gfx.preedit = (!text.is_empty()).then_some(text);
-                gfx.window.request_redraw();
+                // The compositor reports the (often empty) preedit state
+                // after every cursor-area commit; only redraw on a change.
+                let preedit = (!text.is_empty()).then_some(text);
+                if gfx.preedit != preedit {
+                    gfx.preedit = preedit;
+                    gfx.window.request_redraw();
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 gfx.preedit = None;
+                if gfx.confirm.is_some() {
+                    gfx.answer(text.eq_ignore_ascii_case("y"));
+                    return;
+                }
                 gfx.write_input(text.as_bytes());
             }
             WindowEvent::Ime(Ime::Disabled) => {
@@ -836,14 +1620,14 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 // Horizontal wheel only means something to applications.
                 if cols.abs() >= 1.0
-                    && let Some(modes) = gfx.reporting_mouse()
+                    && let Some((target, modes)) = gfx.reporting_mouse()
                 {
                     let button = if cols > 0.0 {
                         MouseButton::WheelLeft
                     } else {
                         MouseButton::WheelRight
                     };
-                    gfx.report_mouse(button, MouseAction::Press, modes);
+                    gfx.report_mouse(target, button, MouseAction::Press, modes);
                 }
                 gfx.scroll(lines, &self.config);
             }
@@ -859,6 +1643,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
+        if gfx.quit || gfx.tabs.is_empty() {
+            event_loop.exit();
+            return;
+        }
         // Started late so its thread stays out of the startup path.
         if !self.watching_appearance && !gfx.first_frame && self.config.follows_system() {
             self.watching_appearance = true;
@@ -880,7 +1668,7 @@ impl ApplicationHandler<UserEvent> for App {
         if gfx.sync_since.is_some_and(|s| now >= s + SYNC_TIMEOUT) {
             gfx.window.request_redraw();
         }
-        if now >= gfx.blink_at + BLINK_INTERVAL {
+        if gfx.blinking(&self.config) && now >= gfx.blink_at + BLINK_INTERVAL {
             gfx.blink_on = !gfx.blink_on;
             gfx.blink_at = now;
             gfx.window.request_redraw();

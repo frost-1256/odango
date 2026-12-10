@@ -54,6 +54,15 @@ pub struct Pty {
 impl Pty {
     /// Spawn `program` (or `$SHELL`, falling back to `/bin/sh`) on a new PTY.
     pub fn spawn(program: Option<&OsStr>, size: WinSize) -> io::Result<Self> {
+        Self::spawn_in(program, size, None)
+    }
+
+    /// [`Pty::spawn`] in directory `cwd` (ignored if it no longer exists).
+    pub fn spawn_in(
+        program: Option<&OsStr>,
+        size: WinSize,
+        cwd: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
         let master =
             rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         rustix::pty::grantpt(&master)?;
@@ -83,6 +92,9 @@ impl Pty {
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "odango")
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+            cmd.current_dir(dir);
+        }
         for name in PRIVATE_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             cmd.env_remove(name);
         }
@@ -125,6 +137,20 @@ impl Pty {
 
     pub fn child_id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// The name of the program in the foreground of the terminal when it is
+    /// not the spawned shell itself (e.g. `vim` started from the shell).
+    pub fn foreground_job(&self) -> Option<String> {
+        let pgrp = termios::tcgetpgrp(self.master.as_fd()).ok()?;
+        if pgrp.as_raw_nonzero().get() as u32 == self.child.id() {
+            return None;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", pgrp.as_raw_nonzero()));
+        Some(match comm {
+            Ok(name) if !name.trim().is_empty() => name.trim().to_owned(),
+            _ => "a program".to_owned(),
+        })
     }
 }
 
@@ -187,5 +213,42 @@ mod tests {
             out.extend_from_slice(&buf[..n]);
         }
         assert!(String::from_utf8_lossy(&out).contains("24 80"));
+    }
+
+    #[test]
+    fn reports_the_foreground_job() {
+        let size = WinSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let pty = Pty::spawn(Some(OsStr::new("/bin/sh")), size).unwrap();
+        let wait_for = |want: Option<&str>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let job = pty.foreground_job();
+                if job.as_deref() == want {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "got {job:?}, want {want:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // Drain output so the shell never blocks on a full PTY buffer.
+        let mut r = pty.reader().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        wait_for(None);
+        let mut w = pty.writer().unwrap();
+        std::io::Write::write_all(&mut w, b"sleep 30\n").unwrap();
+        wait_for(Some("sleep"));
+        std::io::Write::write_all(&mut w, b"\x03").unwrap();
+        wait_for(None);
     }
 }

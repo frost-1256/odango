@@ -4,6 +4,8 @@
 //! whatever is readable and tells the UI which panes changed
 //! (`docs/DESIGN.md` §5.3). Tabs and splits (M3) build on [`Mux`].
 
+pub mod layout;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
@@ -60,6 +62,18 @@ impl Pane {
         let _ = odango_pty::write_all(&self.writer, bytes);
     }
 
+    /// The shell's working directory: what it reported (OSC 7), else what
+    /// the kernel says about the shell process.
+    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        let reported = self.lock_term().cwd().and_then(file_url_path);
+        reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.pty.child_id())).ok())
+    }
+
+    /// The program running in the foreground, if it isn't the shell.
+    pub fn foreground_job(&self) -> Option<String> {
+        self.pty.foreground_job()
+    }
+
     pub fn resize(&self, size: PaneSize) {
         self.shared
             .term
@@ -68,6 +82,24 @@ impl Pane {
             .resize(size.cols as usize, size.rows as usize);
         let _ = self.pty.resize(size);
     }
+}
+
+/// The path of a `file://host/path` URL (percent-decoded).
+fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = url.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let mut out = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    Some(std::ffi::OsString::from_vec(out).into())
 }
 
 enum Command {
@@ -134,8 +166,9 @@ impl Mux {
         &mut self,
         program: Option<&std::ffi::OsStr>,
         size: PaneSize,
+        cwd: Option<&std::path::Path>,
     ) -> io::Result<PaneId> {
-        let pty = Pty::spawn(program, size)?;
+        let pty = Pty::spawn_in(program, size, cwd)?;
         self.add_pane(pty, size)
     }
 
@@ -171,6 +204,11 @@ impl Mux {
 
     pub fn pane(&self, id: PaneId) -> Option<&Pane> {
         self.panes.get(&id)
+    }
+
+    /// Every live pane, in no particular order.
+    pub fn pane_ids(&self) -> impl Iterator<Item = PaneId> + '_ {
+        self.panes.keys().copied()
     }
 
     pub fn remove_pane(&mut self, id: PaneId) {
@@ -344,7 +382,10 @@ mod tests {
         })
         .unwrap();
         let ids: Vec<_> = (0..8)
-            .map(|_| mux.spawn_pane(Some("/bin/sh".as_ref()), size()).unwrap())
+            .map(|_| {
+                mux.spawn_pane(Some("/bin/sh".as_ref()), size(), None)
+                    .unwrap()
+            })
             .collect();
         for (i, &id) in ids.iter().enumerate() {
             mux.pane(id)
@@ -365,5 +406,19 @@ mod tests {
                 .collect();
             assert!(text.contains(&format!("pane-{i}")), "pane {i}: {text}");
         }
+    }
+
+    #[test]
+    fn file_urls() {
+        use std::path::Path;
+        assert_eq!(
+            super::file_url_path("file://host/home/me/my%20dir").as_deref(),
+            Some(Path::new("/home/me/my dir"))
+        );
+        assert_eq!(
+            super::file_url_path("file:///tmp").as_deref(),
+            Some(Path::new("/tmp"))
+        );
+        assert_eq!(super::file_url_path("http://x/y"), None);
     }
 }

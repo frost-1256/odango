@@ -340,8 +340,11 @@ impl Term {
         self.state.cwd.as_deref()
     }
 
-    /// The full text of a cell: its grapheme cluster if it has combining
-    /// marks, otherwise `None` (use `cell.ch`).
+    /// The window title set by the application (OSC 0 / 2).
+    pub fn title(&self) -> Option<&str> {
+        self.state.title.as_deref()
+    }
+
     /// The underline color of `cell` (SGR 58); `None` = the text color.
     pub fn underline_color(&self, cell: &Cell) -> Option<Color> {
         match cell.ul {
@@ -354,6 +357,8 @@ impl Term {
         }
     }
 
+    /// The full text of a cell: its grapheme cluster if it has combining
+    /// marks, otherwise `None` (use `cell.ch`).
     pub fn cluster(&self, cell: &Cell) -> Option<&str> {
         if !cell.flags.contains(Flags::CLUSTER) {
             return None;

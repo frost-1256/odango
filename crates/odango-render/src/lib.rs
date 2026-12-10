@@ -82,14 +82,45 @@ pub struct Renderer {
     clear_color: Rgb,
 }
 
-/// Per-frame inputs besides the terminal itself.
-pub struct Frame<'a> {
-    pub padding: f32,
+/// One pane to draw: its terminal and where its cells go.
+pub struct PaneView<'a> {
+    pub term: &'a Term,
+    /// Top-left corner of the first cell, in window pixels.
+    pub x: f32,
+    pub y: f32,
+    /// The pane's area (cells plus any leftover pixels), filled with the
+    /// pane's background when it differs from the window's.
+    pub width: f32,
+    pub height: f32,
+    /// The pane has keyboard focus (solid cursor) and the window too.
     pub focused: bool,
     /// Blinking cursor phase: `false` hides a blinking cursor.
     pub cursor_blink_on: bool,
     /// IME composition text, drawn at the cursor.
     pub preedit: Option<&'a str>,
+}
+
+/// A line of UI text (tab titles), laid out on the cell grid from `x`, `y`.
+pub struct Label {
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub color: Rgb,
+    pub bold: bool,
+    /// Text past this x is cut off with "…".
+    pub max_x: f32,
+}
+
+/// Everything in one frame.
+#[derive(Default)]
+pub struct Scene<'a> {
+    pub panes: Vec<PaneView<'a>>,
+    /// Window decorations (tab bar, borders) as (x, y, w, h, color), drawn
+    /// under the text.
+    pub rects: Vec<([f32; 4], Rgb)>,
+    /// Opaque boxes drawn over the panes (dialogs), under the labels.
+    pub overlays: Vec<([f32; 4], Rgb)>,
+    pub labels: Vec<Label>,
 }
 
 impl Renderer {
@@ -176,12 +207,12 @@ impl Renderer {
         self.ascii.iter_mut().for_each(|t| t.fill(None));
     }
 
-    /// Build the frame from the terminal state. Call while holding the terminal lock,
-    /// then release it and call [`Renderer::render`].
-    pub fn prepare(&mut self, term: &Term, fonts: &mut FontSet, config: &Config, frame: &Frame) {
+    /// Build the frame. Call while holding the terminal locks, then release
+    /// them and call [`Renderer::render`].
+    pub fn prepare(&mut self, scene: &Scene, fonts: &mut FontSet, config: &Config) {
         // If an atlas fills up mid-frame, grow it and start the frame over.
         for _ in 0..4 {
-            if self.build(term, fonts, config, frame) {
+            if self.build(scene, fonts, config) {
                 return;
             }
             match self.overflow.take() {
@@ -194,37 +225,68 @@ impl Renderer {
     }
 
     /// Returns false when the atlas overflowed.
-    fn build(&mut self, term: &Term, fonts: &mut FontSet, config: &Config, frame: &Frame) -> bool {
+    fn build(&mut self, scene: &Scene, fonts: &mut FontSet, config: &Config) -> bool {
         self.backgrounds.clear();
         self.foregrounds.clear();
+        // A lone pane colors the whole window (padding included) with its
+        // background, which the application may have changed (OSC 11).
+        self.clear_color = match scene.panes.as_slice() {
+            [only] => ColorTable::new(only.term, config).table[COLOR_BG],
+            _ => config.palette.background,
+        };
+        for &(r, color) in &scene.rects {
+            self.backgrounds.push(rect(r[0], r[1], r[2], r[3], color));
+        }
+        for pane in &scene.panes {
+            if !self.build_pane(pane, fonts, config) {
+                return false;
+            }
+        }
+        for &(r, color) in &scene.overlays {
+            self.foregrounds.push(rect(r[0], r[1], r[2], r[3], color));
+        }
+        for label in &scene.labels {
+            if !self.push_label(fonts, label) {
+                return false;
+            }
+        }
+        true
+    }
 
+    /// Returns false when the atlas overflowed.
+    fn build_pane(&mut self, pane: &PaneView, fonts: &mut FontSet, config: &Config) -> bool {
+        let term = pane.term;
         let colors = ColorTable::new(term, config);
         let palette = &config.palette;
         let m = fonts.metrics();
         let (cw, ch) = (m.width as f32, m.height as f32);
-        let padding = frame.padding;
+        let (ox, oy) = (pane.x, pane.y);
         let default_bg = colors.table[COLOR_BG];
-        self.clear_color = default_bg;
+        if default_bg != self.clear_color {
+            self.backgrounds
+                .push(rect(ox, oy, pane.width, pane.height, default_bg));
+        }
         let cursor_color = colors.table[COLOR_CURSOR];
         let selection = term.selection_spans();
 
         let cursor = term.cursor();
         let modes = term.modes();
+        let blink = modes.cursor_blink || config.cursor_blink;
         let show_cursor = modes.cursor_visible
             && term.display_offset() == 0
-            && (!modes.cursor_blink || frame.cursor_blink_on || !frame.focused);
+            && (!blink || pane.cursor_blink_on || !pane.focused);
         // A block cursor inverts the cell; other shapes are drawn on top.
-        let block_cursor = show_cursor && frame.focused && modes.cursor_shape == CursorShape::Block;
+        let block_cursor = show_cursor && pane.focused && modes.cursor_shape == CursorShape::Block;
 
         for y in 0..term.rows() {
             let row = term.visible_row(y);
-            let py = padding + y as f32 * ch;
+            let py = oy + y as f32 * ch;
             let selected = selection.row(y);
             for (x, cell) in row.cells.iter().enumerate() {
                 if cell.flags.contains(Flags::WIDE_SPACER) {
                     continue;
                 }
-                let px = padding + x as f32 * cw;
+                let px = ox + x as f32 * cw;
                 let span = if cell.flags.contains(Flags::WIDE) {
                     2.0
                 } else {
@@ -254,7 +316,7 @@ impl Renderer {
                         cw * span,
                         &m,
                         modes.cursor_shape,
-                        frame.focused,
+                        pane.focused,
                         cursor_color,
                     );
                 }
@@ -305,8 +367,8 @@ impl Renderer {
             }
         }
 
-        if let Some(text) = frame.preedit.filter(|t| !t.is_empty()) {
-            if !self.push_preedit(fonts, text, term, &m, frame, &colors) {
+        if let Some(text) = pane.preedit.filter(|t| !t.is_empty()) {
+            if !self.push_preedit(fonts, text, pane, &m, &colors) {
                 return false;
             }
         }
@@ -443,11 +505,11 @@ impl Renderer {
         &mut self,
         fonts: &mut FontSet,
         text: &str,
-        term: &Term,
+        pane: &PaneView,
         m: &CellMetrics,
-        frame: &Frame,
         colors: &ColorTable,
     ) -> bool {
+        let term = pane.term;
         use unicode_width::UnicodeWidthChar;
         let (cw, ch) = (m.width as f32, m.height as f32);
         let cols = term.cols();
@@ -468,8 +530,8 @@ impl Renderer {
             if y >= term.rows() {
                 break;
             }
-            let px = frame.padding + x as f32 * cw;
-            let py = frame.padding + y as f32 * ch;
+            let px = pane.x + x as f32 * cw;
+            let py = pane.y + y as f32 * ch;
             let wpx = cw * w as f32;
             // Opaque background so the text underneath does not show through.
             self.foregrounds.push(rect(px, py, wpx, ch, bg));
@@ -478,6 +540,37 @@ impl Renderer {
             }
             self.foregrounds
                 .push(rect(px, py + m.underline_position as f32, wpx, t, fg));
+            x += w;
+        }
+        true
+    }
+
+    /// UI text on the cell grid; cut with "…" at `max_x`. False when the
+    /// atlas overflowed.
+    fn push_label(&mut self, fonts: &mut FontSet, label: &Label) -> bool {
+        use unicode_width::UnicodeWidthChar;
+        let m = fonts.metrics();
+        let cw = m.width as f32;
+        let mut x = label.x;
+        let mut chars = label.text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let w = c.width().unwrap_or(0) as f32 * cw;
+            if w == 0.0 {
+                continue;
+            }
+            // Leave room for the ellipsis unless this is the last character.
+            let room = if chars.peek().is_some() { cw } else { 0.0 };
+            if x + w + room > label.max_x {
+                if x + cw <= label.max_x
+                    && !self.push_glyph(fonts, '…', label.bold, x, label.y, cw, &m, label.color)
+                {
+                    return false;
+                }
+                break;
+            }
+            if !self.push_glyph(fonts, c, label.bold, x, label.y, w, &m, label.color) {
+                return false;
+            }
             x += w;
         }
         true
