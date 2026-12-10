@@ -52,6 +52,8 @@ pub enum Action {
     QuickSelect,
     /// Label the URLs on screen; a label opens one.
     OpenUrl,
+    /// Move over the text with vi keys and select / copy it.
+    CopyMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +102,7 @@ const SIMPLE: &[(&str, Action, &str)] = {
         ("command_palette", CommandPalette, "Command palette"),
         ("quick_select", QuickSelect, "Quick select (copy)"),
         ("open_url", OpenUrl, "Open URL on screen"),
+        ("copy_mode", CopyMode, "Copy mode (vi keys)"),
     ]
 };
 
@@ -308,6 +311,7 @@ impl Default for Keybindings {
             ("ctrl+shift+p", CommandPalette),
             ("ctrl+shift+space", QuickSelect),
             ("ctrl+shift+l", OpenUrl),
+            ("ctrl+shift+x", CopyMode),
         ]
         .into_iter()
         .map(|(k, a)| (KeyCombo::parse(k).expect(k), a))

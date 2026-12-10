@@ -1,7 +1,10 @@
 //! odango 🍡 — frontend: window, tabs, input, drawing.
 
+mod anim;
+mod blur;
 mod clipboard;
 mod clipboard_x11;
+mod copymode;
 mod gl;
 mod input;
 mod palette;
@@ -19,7 +22,7 @@ use glutin::context::NotCurrentGlContext;
 use glutin::display::GlDisplay;
 use glutin::surface::{GlSurface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use odango_config::keys::{Action, Dir as KeyDir, KeyCombo};
-use odango_config::{Config, Rgb};
+use odango_config::{Config, Palette, Rgb};
 use odango_font::FontSet;
 use odango_mux::layout::{Direction, Rect, Split, Tab, TabId};
 use odango_mux::{Mux, MuxEvent, Pane, PaneId, PaneSize};
@@ -96,7 +99,13 @@ struct App {
     /// The desktop prefers dark colors (only tracked for theme pairs).
     system_dark: Option<bool>,
     watching_appearance: bool,
+    /// The theme shown while one is previewed in the command palette, and
+    /// the colors to go back to.
+    theme_preview: Option<(String, Box<SavedColors>)>,
 }
+
+/// A palette and the dark / light pair it may come from.
+type SavedColors = (Palette, Option<Box<(Palette, Palette)>>);
 
 /// Everything that exists once the window is up.
 struct Gfx {
@@ -104,6 +113,11 @@ struct Gfx {
     renderer: Renderer,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
+    /// Background blur through ext-background-effect-v1 (before `window`:
+    /// it uses the window's surface).
+    blur: Option<blur::Blur>,
+    /// [`blur::Blur::new`] was tried (it is only tried once).
+    blur_tried: bool,
     window: Window,
     fonts: FontSet,
     mux: Mux,
@@ -129,6 +143,15 @@ struct Gfx {
     /// Cursor blink phase and when it last changed.
     blink_on: bool,
     blink_at: Instant,
+    /// When the blinking cursor began fading in or out.
+    blink_fade_at: Instant,
+    /// The blink fade step on screen.
+    blink_drawn: u32,
+    anim: anim::Animator,
+    /// `animation` from the config.
+    animations: bool,
+    /// The next [`Gfx::relayout`] animates the panes to their new places.
+    animate_layout: bool,
     first_frame: bool,
     /// Pane areas in the active tab (from [`Gfx::relayout`]).
     visible: Vec<(PaneId, Rect)>,
@@ -158,6 +181,10 @@ struct Gfx {
     command_palette: Option<palette::Palette>,
     /// Quick select labels on screen (keys pick one).
     quick: Option<quick::QuickSelect>,
+    /// Copy mode in progress (keys move its cursor).
+    copy: Option<copymode::CopyMode>,
+    /// A theme picked in the command palette, to make current.
+    theme_commit: Option<String>,
 }
 
 #[derive(Default)]
@@ -182,6 +209,55 @@ struct MouseState {
 }
 
 impl App {
+    /// Follow the command palette: preview the theme under its selection,
+    /// go back to the previous colors when it moves away or closes, and
+    /// keep a theme that was picked (until the config file changes).
+    fn sync_theme(&mut self) {
+        let Some(gfx) = &mut self.gfx else { return };
+        let old = self.config.clone();
+        if let Some(name) = gfx.theme_commit.take() {
+            if let Some(p) = odango_config::theme(&name) {
+                self.config.palette = p;
+                self.config.schemes = None;
+            }
+            self.theme_preview = None;
+        } else {
+            let want = gfx
+                .command_palette
+                .as_ref()
+                .and_then(palette::Palette::chosen_theme);
+            let showing = self.theme_preview.as_ref().map(|(n, _)| n.clone());
+            if want == showing {
+                return;
+            }
+            match want {
+                Some(name) => {
+                    let Some(p) = odango_config::theme(&name) else {
+                        return;
+                    };
+                    let saved = match self.theme_preview.take() {
+                        Some((_, saved)) => saved,
+                        None => {
+                            Box::new((self.config.palette.clone(), self.config.schemes.clone()))
+                        }
+                    };
+                    self.config.palette = p;
+                    self.config.schemes = None;
+                    self.theme_preview = Some((name, saved));
+                }
+                None => {
+                    let Some((_, saved)) = self.theme_preview.take() else {
+                        return;
+                    };
+                    (self.config.palette, self.config.schemes) = *saved;
+                }
+            }
+        }
+        if self.config.palette != old.palette {
+            gfx.apply_config(&old, &self.config);
+        }
+    }
+
     fn trace(&self, phase: &str) {
         if self.trace_startup {
             eprintln!(
@@ -194,7 +270,8 @@ impl App {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Gfx, Box<dyn Error>> {
         let attrs = Window::default_attributes()
             .with_title("odango")
-            .with_inner_size(LogicalSize::new(960.0, 600.0));
+            .with_inner_size(LogicalSize::new(960.0, 600.0))
+            .with_transparent(self.config.background_opacity < 1.0);
         // app_id (Wayland) / WM_CLASS (X11).
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -276,6 +353,8 @@ impl App {
             renderer,
             surface,
             context,
+            blur: None,
+            blur_tried: false,
             window,
             fonts,
             mux,
@@ -294,6 +373,11 @@ impl App {
             sync_since: None,
             blink_on: true,
             blink_at: Instant::now(),
+            blink_fade_at: Instant::now() - anim::BLINK_FADE,
+            blink_drawn: anim::BLINK_STEPS,
+            anim: anim::Animator::default(),
+            animations: self.config.animation,
+            animate_layout: false,
             first_frame: true,
             visible: Vec::new(),
             gaps: Vec::new(),
@@ -306,11 +390,16 @@ impl App {
             search: None,
             command_palette: None,
             quick: None,
+            copy: None,
+            theme_commit: None,
             tab_rects: Vec::new(),
             title: String::new(),
             ime_area: None,
         };
         gfx.relayout();
+        if self.config.background_blur {
+            gfx.set_blur(true);
+        }
         Ok(gfx)
     }
 }
@@ -560,6 +649,34 @@ impl Gfx {
             Some(tab) => tab.layout(self.content, self.gap),
             None => (Vec::new(), Vec::new()),
         };
+        let old: Vec<Rect> = self.visible.iter().map(|v| v.1).collect();
+        if std::mem::take(&mut self.animate_layout) && self.animations {
+            // A new pane grows out of the edge it was split from: sideways
+            // when it shares a row with a pane that was there before.
+            let grow = |r: Rect| {
+                let same_row = old
+                    .iter()
+                    .any(|o| (o.y - r.y).abs() < 1.0 && (o.h - r.h).abs() < 1.0);
+                if same_row {
+                    Rect {
+                        x: r.x + r.w,
+                        w: 0.0,
+                        ..r
+                    }
+                } else {
+                    Rect {
+                        y: r.y + r.h,
+                        h: 0.0,
+                        ..r
+                    }
+                }
+            };
+            self.anim.relayout(&panes, grow, Instant::now());
+        } else {
+            self.anim.place(&panes);
+        }
+        let mux = &self.mux;
+        self.anim.retain(|id| mux.pane(id).is_some());
         self.visible = panes;
         self.gaps = gaps;
         for &(id, area) in &self.visible {
@@ -624,6 +741,9 @@ impl Gfx {
                 active_tab,
                 focused,
                 blink_on,
+                blink_fade_at,
+                anim,
+                animations,
                 preedit,
                 confirm,
                 content,
@@ -633,6 +753,7 @@ impl Gfx {
                 command_palette,
                 window,
                 quick,
+                copy,
                 ..
             } = self;
             let tab_bar = *tab_bar;
@@ -673,6 +794,16 @@ impl Gfx {
                 ));
             }
 
+            let now = Instant::now();
+            anim.begin();
+            let cursor_alpha = if *animations {
+                anim::blink_alpha(*blink_on, now.saturating_duration_since(*blink_fade_at))
+            } else if *blink_on {
+                1.0
+            } else {
+                0.0
+            };
+            let split = visible.len() > 1;
             let mut guards = Vec::with_capacity(visible.len());
             for &(id, _) in visible.iter() {
                 if let Some(pane) = mux.pane(id) {
@@ -698,6 +829,14 @@ impl Gfx {
                     start: i.start,
                     end: i.end,
                     current: false,
+                })
+                .collect();
+            let copy_highlights: Vec<Highlight> = copy
+                .iter()
+                .map(|c| Highlight {
+                    start: c.cursor,
+                    end: c.cursor,
+                    current: true,
                 })
                 .collect();
             for (id, guard) in guards.iter_mut() {
@@ -742,14 +881,34 @@ impl Gfx {
                         PhysicalSize::new(m.width, m.height),
                     ));
                 }
+                let m = fonts.metrics();
+                let shown_cursor = (term.modes().cursor_visible && term.display_offset() == 0)
+                    .then(|| (term.cursor().x, term.cursor().y));
+                let frame = anim.pane(
+                    *id,
+                    shown_cursor,
+                    (term.display_offset(), term.history_base()),
+                    (m.width as f32, m.height as f32),
+                    *animations,
+                    now,
+                );
+                let drawn = frame.rect.unwrap_or(area);
                 scene.panes.push(PaneView {
                     term: &*term,
-                    x: area.x,
-                    y: area.y,
-                    width: area.w,
-                    height: area.h,
+                    x: drawn.x,
+                    y: drawn.y,
+                    width: drawn.w,
+                    height: drawn.h,
                     focused: *focused && focused_pane,
-                    cursor_blink_on: *blink_on,
+                    cursor_alpha,
+                    cursor_px: frame.cursor_px,
+                    scroll_px: frame.scroll_px,
+                    clip: frame.rect.map(|r| [r.x, r.y, r.w, r.h]),
+                    dim: if split && !focused_pane {
+                        config.inactive_pane_dim
+                    } else {
+                        0.0
+                    },
                     preedit: if focused_pane {
                         preedit.as_deref()
                     } else {
@@ -761,6 +920,8 @@ impl Gfx {
                     },
                     highlights: if quick.as_ref().is_some_and(|q| q.pane == *id) {
                         &quick_highlights
+                    } else if copy.as_ref().is_some_and(|c| c.pane == *id) {
+                        &copy_highlights
                     } else if search.as_ref().is_some_and(|s| s.pane == *id) {
                         &search_highlights
                     } else {
@@ -805,6 +966,32 @@ impl Gfx {
                     text: status,
                     color: mix(palette.foreground, palette.background, 0.4),
                     bold: false,
+                    max_x: x + w,
+                });
+            }
+            if let Some(c) = copy
+                && let Some(&(_, area)) = visible.iter().find(|v| v.0 == c.pane)
+            {
+                let cw = fonts.metrics().width as f32;
+                let pad = (6.0 * scale).round();
+                let text = match c.visual() {
+                    None => "COPY",
+                    Some(SelectionKind::Line) => "VISUAL LINE",
+                    Some(SelectionKind::Block) => "VISUAL BLOCK",
+                    Some(_) => "VISUAL",
+                };
+                let w = text.len() as f32 * cw + 2.0 * pad;
+                let x = (area.x + area.w - w).round();
+                let y = area.y + area.h - ch - pad;
+                scene
+                    .overlays
+                    .push(([x, y - pad, w, ch + 2.0 * pad], palette.cursor));
+                scene.labels.push(Label {
+                    x: x + pad,
+                    y,
+                    text: text.into(),
+                    color: palette.background,
+                    bold: true,
                     max_x: x + w,
                 });
             }
@@ -935,6 +1122,11 @@ impl Gfx {
             std::process::exit(1);
         }
         let _ = self.surface.swap_buffers(&self.context);
+        // Keep drawing while something moves (paced by vsync).
+        if self.anim.running() {
+            self.window.request_redraw();
+        }
+        self.blink_drawn = anim::blink_step(self.blink_fade_at.elapsed());
 
         if self.title != window_title {
             self.window.set_title(&window_title);
@@ -984,7 +1176,12 @@ impl Gfx {
             next = Some(since + SYNC_TIMEOUT);
         }
         if self.blinking(config) {
-            let at = self.blink_at + BLINK_INTERVAL;
+            let mut at = self.blink_at + BLINK_INTERVAL;
+            if self.animations
+                && let Some(step) = anim::next_blink_step(self.blink_fade_at, Instant::now())
+            {
+                at = at.min(step);
+            }
             next = Some(next.map_or(at, |n: Instant| n.min(at)));
         } else {
             self.blink_on = true;
@@ -994,11 +1191,30 @@ impl Gfx {
 
     /// Restart the blink cycle with the cursor shown (after typing).
     fn reset_blink(&mut self) {
-        if !self.blink_on {
+        if !self.blink_on || self.blink_drawn != anim::BLINK_STEPS {
             self.window.request_redraw();
         }
         self.blink_on = true;
         self.blink_at = Instant::now();
+        // Typing shows the cursor at once, without fading in.
+        self.blink_fade_at = self.blink_at - anim::BLINK_FADE;
+    }
+
+    /// Ask the compositor to blur what is behind the window: through
+    /// ext-background-effect-v1 when it has it (niri), else KDE's protocol
+    /// (winit).
+    fn set_blur(&mut self, on: bool) {
+        if on && !self.blur_tried {
+            self.blur_tried = true;
+            if let (Ok(d), Ok(w)) = (self.window.display_handle(), self.window.window_handle()) {
+                self.blur = blur::Blur::new(d.as_raw(), w.as_raw());
+            }
+        }
+        match &mut self.blur {
+            Some(b) if b.supported() => b.set(on),
+            _ => self.window.set_blur(on),
+        }
+        self.window.request_redraw();
     }
 
     /// Change the font size (zoom), keeping the loaded faces.
@@ -1030,6 +1246,15 @@ impl Gfx {
         if new.padding != old.padding {
             self.padding = (new.padding * self.window.scale_factor() as f32).round();
             self.resize(self.window.inner_size());
+        }
+        self.animations = new.animation;
+        if new.background_opacity != old.background_opacity {
+            // Wayland: the window's opaque region (the EGL surface always
+            // has an alpha channel), so no restart is needed.
+            self.window.set_transparent(new.background_opacity < 1.0);
+        }
+        if new.background_blur != old.background_blur {
+            self.set_blur(new.background_blur);
         }
         if new.shell_integration != old.shell_integration {
             enable_shell_integration(new);
@@ -1136,6 +1361,7 @@ impl Gfx {
         };
         self.tabs[self.active_tab].split(split, id);
         self.pane_focus_changed(Some(old), Some(id));
+        self.animate_layout = true;
         self.relayout();
         self.window.request_redraw();
         self.reset_blink();
@@ -1279,6 +1505,7 @@ impl Gfx {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.resize(dir, step, self.content, self.gap);
         }
+        self.animate_layout = true;
         self.relayout();
         self.window.request_redraw();
     }
@@ -1287,6 +1514,7 @@ impl Gfx {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.toggle_zoom();
         }
+        self.animate_layout = true;
         self.relayout();
         self.window.request_redraw();
     }
@@ -1404,6 +1632,66 @@ impl Gfx {
         true
     }
 
+    fn toggle_copy_mode(&mut self) {
+        self.window.request_redraw();
+        if let Some(c) = self.copy.take() {
+            if let Some(pane) = self.mux.pane(c.pane) {
+                pane.lock_term().clear_selection();
+            }
+            return;
+        }
+        let Some(id) = self.active_id() else { return };
+        let Some(pane) = self.mux.pane(id) else {
+            return;
+        };
+        self.copy = Some(copymode::CopyMode::new(id, &pane.lock_term()));
+    }
+
+    /// A key press in copy mode.
+    fn copy_key(&mut self, event: &winit::event::KeyEvent) {
+        use copymode::In;
+        let ctrl = self.modifiers.control_key();
+        let input = match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => In::Up,
+            Key::Named(NamedKey::ArrowDown) => In::Down,
+            Key::Named(NamedKey::ArrowLeft) => In::Left,
+            Key::Named(NamedKey::ArrowRight) => In::Right,
+            Key::Named(NamedKey::Home) => In::Home,
+            Key::Named(NamedKey::End) => In::End,
+            Key::Named(NamedKey::PageUp) => In::PageUp,
+            Key::Named(NamedKey::PageDown) => In::PageDown,
+            Key::Named(NamedKey::Escape) => In::Escape,
+            Key::Named(NamedKey::Enter) => In::Enter,
+            Key::Character(c) if ctrl => match c.chars().next() {
+                Some(c) => In::Ctrl(c.to_ascii_lowercase()),
+                None => return,
+            },
+            Key::Character(c) => match c.chars().next() {
+                Some(c) => In::Char(c),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(copy) = &mut self.copy else { return };
+        let Some(pane) = self.mux.pane(copy.pane) else {
+            self.copy = None;
+            return;
+        };
+        let outcome = copy.key(&mut pane.lock_term(), input);
+        match outcome {
+            copymode::Outcome::Stay => {}
+            copymode::Outcome::Exit => self.copy = None,
+            copymode::Outcome::Copy(text) => {
+                self.copy = None;
+                if !text.is_empty() {
+                    self.clipboard.store(true, text.clone());
+                    self.clipboard.store(false, text);
+                }
+            }
+        }
+        self.window.request_redraw();
+    }
+
     fn start_quick(&mut self, mode: quick::Mode) {
         let Some(id) = self.active_id() else { return };
         let Some(pane) = self.mux.pane(id) else {
@@ -1460,10 +1748,12 @@ impl Gfx {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.command_palette = None,
             Key::Named(NamedKey::Enter) => {
-                let action = p.chosen();
+                let chosen = p.chosen();
                 self.command_palette = None;
-                if let Some(action) = action {
-                    self.do_action(action, config);
+                match chosen {
+                    Some(palette::Command::Action(action)) => self.do_action(action, config),
+                    Some(palette::Command::Theme(name)) => self.theme_commit = Some(name),
+                    None => {}
                 }
             }
             Key::Named(NamedKey::ArrowUp) => p.move_selection(-1),
@@ -1551,10 +1841,14 @@ impl Gfx {
             Action::Search => self.toggle_search(),
             Action::QuickSelect => self.start_quick(quick::Mode::Copy),
             Action::OpenUrl => self.start_quick(quick::Mode::OpenUrl),
+            Action::CopyMode => self.toggle_copy_mode(),
             Action::CommandPalette => {
                 self.command_palette = match self.command_palette {
                     Some(_) => None,
-                    None => Some(palette::Palette::new(&config.keys)),
+                    None => Some(palette::Palette::new(
+                        &config.keys,
+                        odango_config::theme_names(),
+                    )),
                 };
                 self.window.request_redraw();
             }
@@ -1581,6 +1875,23 @@ impl Gfx {
         }
         if pressed && self.search.is_some() && self.search_key(event, config) {
             self.consumed_keys.push(event.physical_key);
+            return;
+        }
+        // Copy mode takes every key; shortcuts still work.
+        if self.copy.is_some() {
+            if pressed {
+                self.consumed_keys.push(event.physical_key);
+                match key_action(event, mods, &config.keys) {
+                    Some(action) => self.do_action(action, config),
+                    None => self.copy_key(event),
+                }
+            } else if let Some(i) = self
+                .consumed_keys
+                .iter()
+                .position(|k| *k == event.physical_key)
+            {
+                self.consumed_keys.swap_remove(i);
+            }
             return;
         }
         // Terminal shortcuts are never sent to the application, and neither
@@ -2089,6 +2400,7 @@ impl Gfx {
         if was_focused {
             self.pane_focus_changed(None, self.active_id());
         }
+        self.animate_layout = was_active;
         self.relayout();
         self.window.request_redraw();
         self.tabs.is_empty()
@@ -2245,6 +2557,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => {}
         }
+        self.sync_theme();
     }
 
     /// Last call before the event loop (and the Wayland / X11 connection)
@@ -2283,6 +2596,12 @@ impl ApplicationHandler<UserEvent> for App {
         if gfx.blinking(&self.config) && now >= gfx.blink_at + BLINK_INTERVAL {
             gfx.blink_on = !gfx.blink_on;
             gfx.blink_at = now;
+            gfx.blink_fade_at = now;
+            gfx.window.request_redraw();
+        } else if gfx.animations
+            && gfx.blinking(&self.config)
+            && anim::blink_step(now.saturating_duration_since(gfx.blink_fade_at)) != gfx.blink_drawn
+        {
             gfx.window.request_redraw();
         }
         event_loop.set_control_flow(match gfx.next_deadline(&self.config) {
@@ -2379,6 +2698,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         watching_config: false,
         system_dark,
         watching_appearance: false,
+        theme_preview: None,
     };
     // `exiting` tears the window down while the display connection is alive.
     event_loop.run_app(&mut app)?;

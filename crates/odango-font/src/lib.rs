@@ -286,14 +286,31 @@ impl FontSet {
             Content::Color => true,
             Content::SubpixelMask => return None,
         };
+        let mut data = image.data;
+        // Color glyphs are stored with premultiplied alpha. Color outlines
+        // are composited that way already; bitmaps (PNG) are not.
+        if is_color && matches!(image.source, Source::ColorBitmap(_)) {
+            premultiply(&mut data);
+        }
         Some(RasterGlyph {
             width: p.width,
             height: p.height,
             left: p.left,
             top: p.top,
-            data: image.data,
+            data,
             is_color,
         })
+    }
+}
+
+fn premultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        if a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
+        }
     }
 }
 

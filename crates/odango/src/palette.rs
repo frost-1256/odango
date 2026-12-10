@@ -2,8 +2,16 @@
 
 use odango_config::keys::{Action, Keybindings};
 
+/// What an entry does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Action(Action),
+    /// Switch to this color theme (previewed while selected).
+    Theme(String),
+}
+
 pub struct Entry {
-    pub action: Action,
+    pub command: Command,
     pub title: String,
     /// Config name (`split_right`), matched too.
     name: String,
@@ -22,17 +30,24 @@ pub struct Palette {
 pub const VISIBLE: usize = 10;
 
 impl Palette {
-    pub fn new(keys: &Keybindings) -> Self {
-        let entries = Action::all()
+    /// Every action, then every theme in `themes`.
+    pub fn new(keys: &Keybindings, themes: Vec<String>) -> Self {
+        let mut entries: Vec<Entry> = Action::all()
             .into_iter()
             .filter(|(_, a, _)| *a != Action::CommandPalette)
             .map(|(name, action, title)| Entry {
                 key: keys.key_for(action).map(|k| k.to_string()),
-                action,
+                command: Command::Action(action),
                 title,
                 name,
             })
             .collect();
+        entries.extend(themes.into_iter().map(|theme| Entry {
+            title: format!("Theme: {theme}"),
+            name: format!("theme {theme}"),
+            key: None,
+            command: Command::Theme(theme),
+        }));
         Self {
             query: String::new(),
             selected: 0,
@@ -68,8 +83,16 @@ impl Palette {
         self.selected = 0;
     }
 
-    pub fn chosen(&self) -> Option<Action> {
-        self.matches().get(self.selected).map(|e| e.action)
+    pub fn chosen(&self) -> Option<Command> {
+        self.matches().get(self.selected).map(|e| e.command.clone())
+    }
+
+    /// The theme under the selection, if it is one (to preview it).
+    pub fn chosen_theme(&self) -> Option<String> {
+        match self.chosen()? {
+            Command::Theme(name) => Some(name),
+            Command::Action(_) => None,
+        }
     }
 
     /// The first visible row, so the selection stays in view.
@@ -113,15 +136,19 @@ mod tests {
 
     #[test]
     fn fuzzy_order() {
-        let mut p = Palette::new(&Keybindings::default());
-        assert_eq!(p.matches().len(), Action::all().len() - 1);
-        assert_eq!(p.chosen(), Some(Action::Copy));
+        let themes = vec!["nord".to_owned(), "gruvbox-dark".to_owned()];
+        let mut p = Palette::new(&Keybindings::default(), themes);
+        let action = |a| Some(Command::Action(a));
+        assert_eq!(p.matches().len(), Action::all().len() - 1 + 2);
+        assert_eq!(p.chosen(), action(Action::Copy));
         p.set_query("split r".into());
-        assert_eq!(p.chosen(), Some(Action::SplitRight));
+        assert_eq!(p.chosen(), action(Action::SplitRight));
         p.set_query("nt".into());
-        assert_eq!(p.chosen(), Some(Action::NewTab));
+        assert_eq!(p.chosen(), action(Action::NewTab));
         p.set_query("srch".into());
-        assert_eq!(p.chosen(), Some(Action::Search));
+        assert_eq!(p.chosen(), action(Action::Search));
+        p.set_query("nord".into());
+        assert_eq!(p.chosen_theme().as_deref(), Some("nord"));
         p.set_query("zzzz".into());
         assert_eq!(p.chosen(), None);
         p.set_query("tab".into());

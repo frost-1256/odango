@@ -124,6 +124,12 @@ impl Term {
             })
     }
 
+    /// The row at content line `line` (0 = top of the screen, negative =
+    /// scrollback), ignoring the display offset.
+    pub fn line_row(&self, line: isize) -> Option<&crate::Row> {
+        self.state.line(line)
+    }
+
     /// How many lines have scrolled off the top of the screen so far. A
     /// content line `l` stays the same text as `l + history_base()` while
     /// output keeps scrolling (until it falls off the scrollback).

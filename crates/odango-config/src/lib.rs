@@ -118,6 +118,16 @@ pub struct Config {
     /// Notify when a command that ran at least this long finishes while its
     /// pane is not in view (needs shell integration); 0 turns it off.
     pub notify_command_seconds: f32,
+    /// Opacity of the default background (0 = clear, 1 = opaque). Takes
+    /// effect at startup when it is below 1 (the window needs an alpha
+    /// channel); later changes only change the amount.
+    pub background_opacity: f32,
+    /// Ask the compositor to blur what is behind a translucent window.
+    pub background_blur: bool,
+    /// How much to fade the panes that do not have focus (0 = not at all).
+    pub inactive_pane_dim: f32,
+    /// Animate the cursor, scrolling and pane layout changes.
+    pub animation: bool,
     pub keys: keys::Keybindings,
 }
 
@@ -136,6 +146,10 @@ impl Default for Config {
             confirm_close: true,
             shell_integration: true,
             notify_command_seconds: 10.0,
+            background_opacity: 1.0,
+            background_blur: false,
+            inactive_pane_dim: 0.2,
+            animation: true,
             keys: keys::Keybindings::default(),
         }
     }
@@ -247,6 +261,20 @@ impl Config {
                     key,
                     &mut w,
                 ),
+                "background_opacity" => set(
+                    &mut c.background_opacity,
+                    number(value, 0.0..=1.0),
+                    key,
+                    &mut w,
+                ),
+                "background_blur" => set(&mut c.background_blur, value.as_bool(), key, &mut w),
+                "inactive_pane_dim" => set(
+                    &mut c.inactive_pane_dim,
+                    number(value, 0.0..=1.0),
+                    key,
+                    &mut w,
+                ),
+                "animation" => set(&mut c.animation, value.as_bool(), key, &mut w),
                 "keys" => match value.as_table() {
                     Some(t) => c.keys.parse(t, &mut w),
                     None => w.push("`keys` must be a table".into()),
@@ -350,6 +378,29 @@ impl Palette {
 }
 
 /// A bundled theme, or `themes/<name>.toml` next to the config file.
+/// A theme by name: bundled, or `themes/<name>.toml` next to the config.
+pub fn theme(name: &str) -> Option<Palette> {
+    load_theme(name, &mut Vec::new())
+}
+
+/// Names of every theme: the bundled ones, then the user's (sorted).
+pub fn theme_names() -> Vec<String> {
+    let mut names: Vec<String> = themes::BUILTIN.iter().map(|s| s.to_string()).collect();
+    let dir = Config::path().and_then(|p| Some(p.parent()?.join("themes")));
+    if let Some(entries) = dir.and_then(|d| std::fs::read_dir(d).ok()) {
+        let mut user: Vec<String> = entries
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().into_string().ok()?;
+                Some(name.strip_suffix(".toml")?.to_owned())
+            })
+            .filter(|n| !names.contains(n))
+            .collect();
+        user.sort();
+        names.extend(user);
+    }
+    names
+}
+
 fn load_theme(name: &str, w: &mut Vec<String>) -> Option<Palette> {
     if let Some(p) = themes::builtin(name) {
         return Some(p);

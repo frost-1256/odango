@@ -81,6 +81,8 @@ pub struct Renderer {
     viewport: (u32, u32),
     /// Background of the last prepared frame (the application may change it).
     clear_color: Rgb,
+    /// Opacity of the default background (`background_opacity`).
+    bg_alpha: f32,
 }
 
 /// One pane to draw: its terminal and where its cells go.
@@ -95,8 +97,19 @@ pub struct PaneView<'a> {
     pub height: f32,
     /// The pane has keyboard focus (solid cursor) and the window too.
     pub focused: bool,
-    /// Blinking cursor phase: `false` hides a blinking cursor.
-    pub cursor_blink_on: bool,
+    /// Cursor visibility (blinking fades it): 0 = hidden, 1 = solid.
+    pub cursor_alpha: f32,
+    /// Where the cursor is drawn while it glides to its cell, in pixels from
+    /// the first cell; `None` = on its cell.
+    pub cursor_px: Option<(f32, f32)>,
+    /// Content shifted down by this many pixels (smooth scrolling); the rows
+    /// it uncovers come from the scrollback / screen.
+    pub scroll_px: f32,
+    /// Nothing of the pane is drawn outside this rect (x, y, w, h), e.g.
+    /// while the layout animates.
+    pub clip: Option<[f32; 4]>,
+    /// Fade the pane towards the background by this much (unfocused panes).
+    pub dim: f32,
     /// IME composition text, drawn at the cursor.
     pub preedit: Option<&'a str>,
     /// The link under the pointer, underlined.
@@ -206,7 +219,8 @@ impl Renderer {
             let color = GlyphAtlas::new(&gl, Kind::Color, COLOR_ATLAS_START)?;
 
             gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // The shader outputs premultiplied alpha.
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 
             Ok(Self {
                 gl,
@@ -226,6 +240,7 @@ impl Renderer {
                 foregrounds: Vec::new(),
                 viewport: (1, 1),
                 clear_color: Rgb(0, 0, 0),
+                bg_alpha: 1.0,
             })
         }
     }
@@ -265,6 +280,7 @@ impl Renderer {
     fn build(&mut self, scene: &Scene, fonts: &mut FontSet, config: &Config) -> bool {
         self.backgrounds.clear();
         self.foregrounds.clear();
+        self.bg_alpha = config.background_opacity;
         // A lone pane colors the whole window (padding included) with its
         // background, which the application may have changed (OSC 11).
         self.clear_color = match scene.panes.as_slice() {
@@ -272,7 +288,9 @@ impl Renderer {
             _ => config.palette.background,
         };
         for &(r, color) in &scene.rects {
-            self.backgrounds.push(rect(r[0], r[1], r[2], r[3], color));
+            let a = self.bg_alpha;
+            self.backgrounds
+                .push(rect_a(r[0], r[1], r[2], r[3], color, a));
         }
         for pane in &scene.panes {
             if !self.build_pane(pane, fonts, config) {
@@ -298,10 +316,12 @@ impl Renderer {
         let m = fonts.metrics();
         let (cw, ch) = (m.width as f32, m.height as f32);
         let (ox, oy) = (pane.x, pane.y);
+        let (bg_start, fg_start) = (self.backgrounds.len(), self.foregrounds.len());
         let default_bg = colors.table[COLOR_BG];
-        if default_bg != self.clear_color {
+        if default_bg != self.clear_color || pane.clip.is_some() {
+            let a = self.bg_alpha;
             self.backgrounds
-                .push(rect(ox, oy, pane.width, pane.height, default_bg));
+                .push(rect_a(ox, oy, pane.width, pane.height, default_bg, a));
         }
         let cursor_color = colors.table[COLOR_CURSOR];
         let selection = term.selection_spans();
@@ -309,11 +329,17 @@ impl Renderer {
         let cursor = term.cursor();
         let modes = term.modes();
         let blink = modes.cursor_blink || config.cursor_blink;
-        let show_cursor = modes.cursor_visible
-            && term.display_offset() == 0
-            && (!blink || pane.cursor_blink_on || !pane.focused);
-        // A block cursor inverts the cell; other shapes are drawn on top.
-        let block_cursor = show_cursor && pane.focused && modes.cursor_shape == CursorShape::Block;
+        let cursor_alpha = if blink && pane.focused {
+            pane.cursor_alpha
+        } else {
+            1.0
+        };
+        let show_cursor = modes.cursor_visible && term.display_offset() == 0 && cursor_alpha > 0.0;
+        // A solid cursor on its cell is drawn with the cells (a block inverts
+        // the cell); a moving or fading one separately, over the backgrounds.
+        let cursor_in_cell = show_cursor && pane.cursor_px.is_none() && cursor_alpha >= 1.0;
+        let block_cursor =
+            cursor_in_cell && pane.focused && modes.cursor_shape == CursorShape::Block;
 
         let top = -(term.display_offset() as isize);
         let bottom = top + term.rows() as isize - 1;
@@ -327,11 +353,25 @@ impl Renderer {
         let ligatures = fonts.has_ligatures();
         let mut run_glyphs: Vec<Option<Option<u16>>> = Vec::new();
         let mut run_text = String::new();
-        for y in 0..term.rows() {
-            let row = term.visible_row(y);
-            let py = oy + y as f32 * ch;
-            let selected = selection.row(y);
-            let line = top + y as isize;
+        // Smooth scrolling uncovers rows above or below the screen.
+        let rows = term.rows() as isize;
+        let extra_above = (pane.scroll_px / ch).ceil().max(0.0) as isize;
+        let extra_below = (-pane.scroll_px / ch).ceil().max(0.0) as isize;
+        for yi in -extra_above..rows + extra_below {
+            let line = top + yi;
+            let in_view = (0..rows).contains(&yi);
+            let row = if in_view {
+                term.visible_row(yi as usize)
+            } else {
+                match term.line_row(line) {
+                    Some(row) => row,
+                    None => continue,
+                }
+            };
+            // Selection, cursor: only rows on screen.
+            let y = if in_view { yi as usize } else { usize::MAX };
+            let py = oy + yi as f32 * ch + pane.scroll_px;
+            let selected = if in_view { selection.row(y) } else { None };
             if ligatures {
                 shape_row(fonts, row, &mut run_glyphs, &mut run_text);
             }
@@ -347,9 +387,7 @@ impl Renderer {
                     row_highlights.push((from..to, h.current));
                 }
             }
-            let hover_cols = pane
-                .hover
-                .span_cols(y as isize - term.display_offset() as isize, row.cells.len());
+            let hover_cols = pane.hover.span_cols(line, row.cells.len());
             // Second half of a flag drawn across two single-width cells.
             let mut flag_half = false;
             for (x, cell) in row.cells.iter().enumerate() {
@@ -388,7 +426,7 @@ impl Renderer {
                 if bg != default_bg {
                     self.backgrounds.push(rect(px, py, cw * span, ch, bg));
                 }
-                if show_cursor && is_cursor && !block_cursor {
+                if cursor_in_cell && is_cursor && !block_cursor {
                     self.push_cursor(
                         px,
                         py,
@@ -397,6 +435,7 @@ impl Renderer {
                         modes.cursor_shape,
                         pane.focused,
                         cursor_color,
+                        1.0,
                     );
                 }
 
@@ -507,9 +546,57 @@ impl Renderer {
             }
         }
 
+        if show_cursor && !cursor_in_cell {
+            let wide = cursor.y < term.rows()
+                && term
+                    .visible_row(cursor.y)
+                    .cells
+                    .get(cursor.x)
+                    .is_some_and(|c| c.flags.contains(Flags::WIDE));
+            let (cx, cy) = pane
+                .cursor_px
+                .unwrap_or((cursor.x as f32 * cw, cursor.y as f32 * ch));
+            self.push_cursor(
+                ox + cx,
+                oy + cy + pane.scroll_px,
+                if wide { cw * 2.0 } else { cw },
+                &m,
+                modes.cursor_shape,
+                pane.focused,
+                cursor_color,
+                cursor_alpha,
+            );
+        }
+
         if let Some(text) = pane.preedit.filter(|t| !t.is_empty()) {
             if !self.push_preedit(fonts, text, pane, &m, &colors) {
                 return false;
+            }
+        }
+        if pane.dim > 0.0 {
+            self.foregrounds.push(rect_a(
+                ox,
+                oy,
+                pane.width,
+                pane.height,
+                default_bg,
+                pane.dim,
+            ));
+        }
+        // Clip to the pane's clip rect, and to its cells while scrolling.
+        let cells = [ox, oy, term.cols() as f32 * cw, term.rows() as f32 * ch];
+        let clip = match (pane.clip, pane.scroll_px != 0.0) {
+            (Some(c), true) => Some(intersect(c, cells)),
+            (Some(c), false) => Some(c),
+            (None, true) => Some(cells),
+            (None, false) => None,
+        };
+        if let Some(clip) = clip {
+            for inst in self.backgrounds[bg_start..]
+                .iter_mut()
+                .chain(&mut self.foregrounds[fg_start..])
+            {
+                clip_instance(inst, clip);
             }
         }
         true
@@ -525,22 +612,23 @@ impl Renderer {
         shape: CursorShape,
         focused: bool,
         c: Rgb,
+        a: f32,
     ) {
         let ch = m.height as f32;
         // Thick enough to see at any DPI.
         let t = (m.stroke_thickness as f32 * 2.0).max(2.0);
         if !focused {
             let t = m.stroke_thickness as f32;
-            self.backgrounds.push(rect(px, py, w, t, c));
-            self.backgrounds.push(rect(px, py + ch - t, w, t, c));
-            self.backgrounds.push(rect(px, py, t, ch, c));
-            self.backgrounds.push(rect(px + w - t, py, t, ch, c));
+            self.backgrounds.push(rect_a(px, py, w, t, c, a));
+            self.backgrounds.push(rect_a(px, py + ch - t, w, t, c, a));
+            self.backgrounds.push(rect_a(px, py, t, ch, c, a));
+            self.backgrounds.push(rect_a(px + w - t, py, t, ch, c, a));
             return;
         }
         match shape {
-            CursorShape::Bar => self.foregrounds.push(rect(px, py, t, ch, c)),
-            CursorShape::Underline => self.foregrounds.push(rect(px, py + ch - t, w, t, c)),
-            CursorShape::Block => self.backgrounds.push(rect(px, py, w, ch, c)),
+            CursorShape::Bar => self.foregrounds.push(rect_a(px, py, t, ch, c, a)),
+            CursorShape::Underline => self.foregrounds.push(rect_a(px, py + ch - t, w, t, c, a)),
+            CursorShape::Block => self.backgrounds.push(rect_a(px, py, w, ch, c, a)),
         }
     }
 
@@ -844,8 +932,10 @@ impl Renderer {
         let gl = &self.gl;
         let count = self.backgrounds.len() + self.foregrounds.len();
         unsafe {
+            // Premultiplied alpha (the window may be translucent).
             let [r, g, b, _] = to_rgba(self.clear_color);
-            gl.clear_color(r, g, b, 1.0);
+            let a = self.bg_alpha;
+            gl.clear_color(r * a, g * a, b * a, a);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if count == 0 {
                 return Ok(());
@@ -923,6 +1013,50 @@ fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgb) -> Instance {
         color: to_rgba(color),
         kind: KIND_RECT,
     }
+}
+
+/// A rect with opacity `a`.
+#[inline]
+fn rect_a(x: f32, y: f32, w: f32, h: f32, color: Rgb, a: f32) -> Instance {
+    let mut r = rect(x, y, w, h, color);
+    r.color[3] = a;
+    r
+}
+
+/// The overlap of two rects (x, y, w, h); empty ones have zero size.
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+/// Cut an instance down to `clip`. Textured quads keep their texture in
+/// place; decorations drawn by the shader are dropped when cut vertically.
+fn clip_instance(inst: &mut Instance, clip: [f32; 4]) {
+    let r = inst.rect;
+    let c = intersect(r, clip);
+    if c == r {
+        return;
+    }
+    if c[2] <= 0.0 || c[3] <= 0.0 {
+        inst.rect[2] = 0.0;
+        inst.rect[3] = 0.0;
+        return;
+    }
+    let kind = inst.kind;
+    if kind == KIND_MASK || kind == KIND_COLOR {
+        let [u0, v0, u1, v1] = inst.uv;
+        let fx = |x: f32| u0 + (u1 - u0) * (x - r[0]) / r[2];
+        let fy = |y: f32| v0 + (v1 - v0) * (y - r[1]) / r[3];
+        inst.uv = [fx(c[0]), fy(c[1]), fx(c[0] + c[2]), fy(c[1] + c[3])];
+    } else if kind != KIND_RECT && (c[1] != r[1] || c[3] != r[3]) {
+        inst.rect[2] = 0.0;
+        inst.rect[3] = 0.0;
+        return;
+    }
+    inst.rect = c;
 }
 
 fn place_glyph(
@@ -1062,12 +1196,14 @@ uniform sampler2D u_color;
 out vec4 o_color;
 
 void main() {
+    // Output is premultiplied alpha; color glyphs are stored premultiplied.
     if (v_kind == 0) {
-        o_color = v_color;
+        o_color = vec4(v_color.rgb * v_color.a, v_color.a);
     } else if (v_kind == 1) {
-        o_color = vec4(v_color.rgb, v_color.a * texture(u_mask, v_uv).r);
+        float a = v_color.a * texture(u_mask, v_uv).r;
+        o_color = vec4(v_color.rgb * a, a);
     } else if (v_kind == 2) {
-        o_color = texture(u_color, v_uv);
+        o_color = texture(u_color, v_uv) * v_color.a;
     } else {
         // v_param: thickness, period, rect height.
         float t = v_param.x;
@@ -1086,7 +1222,7 @@ void main() {
             // Dotted / dashed: on for the first half of each period.
             a = mod(v_x, period) < period * 0.5 ? 1.0 : 0.0;
         }
-        o_color = vec4(v_color.rgb, v_color.a * a);
+        o_color = vec4(v_color.rgb * v_color.a * a, v_color.a * a);
     }
 }
 "#;
@@ -1097,12 +1233,12 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
-/// Shape the runs of plain ASCII cells in `row` (ligatures): afterwards
-/// `out[x]` is `Some(glyph choice)` for cells whose glyph shaping changed.
 fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+/// Shape the runs of plain ASCII cells in `row` (ligatures): afterwards
+/// `out[x]` is `Some(glyph choice)` for cells whose glyph shaping changed.
 fn shape_row(
     fonts: &mut FontSet,
     row: &odango_term::Row,
