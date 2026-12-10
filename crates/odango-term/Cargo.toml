@@ -1,0 +1,25 @@
+[package]
+name = "odango-term"
+description = "VT parser state machine and terminal grid model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+unicode-width = "0.2.3"
+odango-simd = { path = "../odango-simd" }
+
+vte = { version = "0.15.0", optional = true }
+
+[features]
+# Expose the vte-based reference parser for benchmarks.
+vte-reference = ["dep:vte"]
+
+[dev-dependencies]
+vte = "0.15.0"
+
+[[bench]]
+name = "throughput"
+harness = false
+required-features = ["vte-reference"]

@@ -1,0 +1,138 @@
+{
+  description = "odango — a stylish, feature-rich, lightning-fast terminal emulator written in Rust";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { self, nixpkgs, rust-overlay }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
+        f (import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        }));
+
+      # rust-toolchain.toml で日付を固定した nightly (devShell とパッケージで共通)
+      mkToolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+      # winit / GPU が実行時に dlopen するライブラリ (Linux)
+      runtimeLibs = pkgs: with pkgs; lib.optionals stdenv.hostPlatform.isLinux [
+        wayland
+        libxkbcommon
+        vulkan-loader
+        libGL
+        libx11
+        libxcursor
+        libxi
+        libxrandr
+        fontconfig
+        freetype
+      ];
+    in
+    {
+      devShells = forAllSystems (pkgs:
+        let
+          toolchain = mkToolchain pkgs;
+          libs = runtimeLibs pkgs;
+        in
+        {
+          default = pkgs.mkShell ({
+            packages = [
+              toolchain
+              pkgs.pkg-config
+              pkgs.cargo-nextest
+              pkgs.cargo-watch
+              pkgs.cargo-flamegraph
+              pkgs.cargo-show-asm
+              pkgs.cargo-pgo
+              pkgs.hyperfine
+              pkgs.vtebench
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.mold
+              pkgs.vulkan-tools
+              pkgs.perf
+              pkgs.llvmPackages.bolt
+            ];
+
+            buildInputs = libs;
+
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs;
+            RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # 開発時のみ mold でリンク高速化 (nix build には影響させない)
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+          });
+        });
+
+      packages = forAllSystems (pkgs:
+        let
+          toolchain = mkToolchain pkgs;
+          rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+
+          # -Z build-std 用: 自分の依存クレートと std の依存クレートをまとめて vendor する
+          cargoDeps = pkgs.symlinkJoin {
+            name = "cargo-vendor-dir"; # cargoSetupHook が期待する名前
+            paths = [
+              (rustPlatform.importCargoLock { lockFile = ./Cargo.lock; })
+              # std の Cargo.lock のコピー (nix/update-std-lock.sh で更新。checks.std-lock で一致を検査)
+              (rustPlatform.importCargoLock { lockFile = ./nix/std-Cargo.lock; })
+            ];
+          };
+
+          mkOdango = { pname ? "odango", rustflags ? [ ] }:
+            rustPlatform.buildRustPackage {
+              inherit pname cargoDeps;
+              version = "0.1.0";
+              src = ./.;
+
+              # std も含めて全体を LTO・最適化する
+              cargoBuildFlags = [ "-Z" "build-std=std,panic_abort" ];
+              env.RUSTFLAGS = builtins.concatStringsSep " " rustflags;
+              doCheck = false; # テストは devShell / CI の cargo nextest で回す
+
+              nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+              buildInputs = runtimeLibs pkgs;
+              postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                wrapProgram $out/bin/odango \
+                  --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)}
+              '';
+              meta = {
+                description = "A stylish, feature-rich, lightning-fast terminal emulator";
+                license = pkgs.lib.licenses.gpl3Only;
+                mainProgram = "odango";
+              };
+            };
+        in
+        {
+          # 配布用: SIMD は実行時に CPU を判定して選ぶ
+          default = mkOdango { };
+          # ビルドしたマシンの CPU 専用 (AVX2 / AVX-512 などを無条件に使う)
+          native = mkOdango {
+            pname = "odango-native";
+            rustflags = [ "-C" "target-cpu=native" ];
+          };
+        });
+
+      checks = forAllSystems (pkgs: {
+        # nix/std-Cargo.lock が toolchain 同梱のものと一致しているか
+        std-lock = pkgs.runCommand "check-std-lock" { } ''
+          if ! diff -q ${./nix/std-Cargo.lock} \
+              ${mkToolchain pkgs}/lib/rustlib/src/rust/library/Cargo.lock; then
+            echo "nix/std-Cargo.lock is stale: run nix/update-std-lock.sh" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+        build = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
+    };
+}

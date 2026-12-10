@@ -1,0 +1,13 @@
+[package]
+name = "odango-render"
+description = "GPU renderer (glyph atlas, instanced cell drawing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glow = "0.18.0"
+odango-term = { path = "../odango-term" }
+odango-font = { path = "../odango-font" }
+odango-config = { path = "../odango-config" }

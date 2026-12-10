@@ -1,0 +1,11 @@
+[package]
+name = "odango-font"
+description = "Font discovery, fallback, shaping, rasterization and caching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["mm", "fs"] }
+swash = "0.2.10"

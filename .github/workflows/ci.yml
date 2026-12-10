@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Flake check (package build + std lock freshness)
+        run: nix flake check -L
+      - name: Clippy
+        run: nix develop -c cargo clippy --workspace --all-targets --features odango-term/vte-reference -- -D warnings
+      - name: Format
+        run: nix develop -c cargo fmt --check
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every SIMD level must behave identically (docs/DESIGN.md §4.6).
+        simd: [scalar, portable, sse2, avx2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Tests (ODANGO_SIMD=${{ matrix.simd }})
+        env:
+          ODANGO_SIMD: ${{ matrix.simd }}
+        run: nix develop -c cargo nextest run --workspace
+
+  bench:
+    # Compare against the base branch on the same runner; fail on a >10% regression.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@v31
+      - name: Throughput vs base
+        run: nix develop -c scripts/bench-compare.sh origin/${{ github.base_ref }} 10

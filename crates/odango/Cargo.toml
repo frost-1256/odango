@@ -1,0 +1,33 @@
+[package]
+name = "odango"
+description = "A stylish, feature-rich, lightning-fast terminal emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# EGL only (no GLX/WGL); see src/gl.rs.
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wayland", "x11"] }
+raw-window-handle = "0.6.2"
+# libwayland-client is dlopen'd regardless (glutin's `wayland` enables
+# wayland-sys/dlopen); `main` resolves it before the GPU driver load starts.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-csd-adwaita"] }
+odango-term = { path = "../odango-term" }
+odango-mux = { path = "../odango-mux" }
+odango-font = { path = "../odango-font" }
+odango-render = { path = "../odango-render" }
+odango-config = { path = "../odango-config" }
+odango-pty = { path = "../odango-pty" }
+glow = "0.18.0"
+# Startup (`main`, src/gl.rs): everything that takes the dynamic loader lock
+# (dlopen'd libraries, lazily dlsym'd `getrandom`) is resolved on the main
+# thread *before* the GL thread dlopens the EGL vendor library, so creating
+# the event loop never queues behind the ~10 ms driver load.
+wayland-sys = { version = "0.31.11", features = ["client", "dlopen"] }
+xkbcommon-dl = "0.4.2"
+getrandom = "0.4.4"
+# Pre-loading the EGL vendor library (src/gl.rs `warm_up`).
+libloading = "0.8.9"
+# Pinning the GL thread to performance cores during startup.
+rustix = { version = "1.1.6", features = ["thread", "fs"] }

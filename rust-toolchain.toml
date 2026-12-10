@@ -1,0 +1,4 @@
+[toolchain]
+# 日付を固定した nightly。更新は意図的に行う (std::simd, -Z build-std などを使うため)
+channel = "nightly-2026-12-08"
+components = ["rustfmt", "clippy", "rust-src", "rust-analyzer", "llvm-tools-preview"]
