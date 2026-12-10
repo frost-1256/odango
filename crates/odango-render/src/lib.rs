@@ -5,13 +5,16 @@
 
 mod atlas;
 mod program;
+mod sprites;
 
 use std::collections::HashMap;
 
 use glow::HasContext;
 use odango_config::{Config, Rgb};
 use odango_font::{CellMetrics, FaceId, FontSet};
-use odango_term::{Color, Flags, Term};
+use odango_term::{
+    COLOR_BG, COLOR_COUNT, COLOR_CURSOR, COLOR_FG, Color, CursorShape, Flags, Term, UnderlineStyle,
+};
 
 use atlas::{GlyphAtlas, Kind};
 
@@ -23,6 +26,11 @@ const COLOR_ATLAS_START: u32 = 256;
 const KIND_RECT: f32 = 0.0;
 const KIND_MASK: f32 = 1.0;
 const KIND_COLOR: f32 = 2.0;
+/// Decorations drawn by the fragment shader; `uv` carries their parameters
+/// (thickness, period, height) instead of atlas coordinates.
+const KIND_CURLY: f32 = 3.0;
+const KIND_DOTTED: f32 = 4.0;
+const KIND_DASHED: f32 = 5.0;
 
 /// Per-instance data: rect (x, y, w, h), uv (u0, v0, u1, v1), rgba, kind.
 #[repr(C)]
@@ -63,11 +71,25 @@ pub struct Renderer {
     overflow: Option<Kind>,
     u_viewport: Option<glow::UniformLocation>,
     glyphs: HashMap<GlyphKey, Option<GlyphEntry>>,
+    /// Characters drawn by `sprites` instead of the font.
+    sprites: HashMap<char, Option<GlyphEntry>>,
     /// Fast path for ASCII: [bold][char] -> glyph.
     ascii: Box<[[Option<Option<GlyphEntry>>; 128]; 2]>,
     backgrounds: Vec<Instance>,
     foregrounds: Vec<Instance>,
     viewport: (u32, u32),
+    /// Background of the last prepared frame (the application may change it).
+    clear_color: Rgb,
+}
+
+/// Per-frame inputs besides the terminal itself.
+pub struct Frame<'a> {
+    pub padding: f32,
+    pub focused: bool,
+    /// Blinking cursor phase: `false` hides a blinking cursor.
+    pub cursor_blink_on: bool,
+    /// IME composition text, drawn at the cursor.
+    pub preedit: Option<&'a str>,
 }
 
 impl Renderer {
@@ -130,10 +152,12 @@ impl Renderer {
                 overflow: None,
                 u_viewport: None,
                 glyphs: HashMap::new(),
+                sprites: HashMap::new(),
                 ascii: Box::new([[None; 128]; 2]),
                 backgrounds: Vec::new(),
                 foregrounds: Vec::new(),
                 viewport: (1, 1),
+                clear_color: Rgb(0, 0, 0),
             })
         }
     }
@@ -148,22 +172,16 @@ impl Renderer {
         self.mask.clear();
         self.color.clear();
         self.glyphs.clear();
+        self.sprites.clear();
         self.ascii.iter_mut().for_each(|t| t.fill(None));
     }
 
     /// Build the frame from the terminal state. Call while holding the terminal lock,
     /// then release it and call [`Renderer::render`].
-    pub fn prepare(
-        &mut self,
-        term: &Term,
-        fonts: &mut FontSet,
-        config: &Config,
-        padding: f32,
-        focused: bool,
-    ) {
+    pub fn prepare(&mut self, term: &Term, fonts: &mut FontSet, config: &Config, frame: &Frame) {
         // If an atlas fills up mid-frame, grow it and start the frame over.
         for _ in 0..4 {
-            if self.build(term, fonts, config, padding, focused) {
+            if self.build(term, fonts, config, frame) {
                 return;
             }
             match self.overflow.take() {
@@ -176,28 +194,32 @@ impl Renderer {
     }
 
     /// Returns false when the atlas overflowed.
-    fn build(
-        &mut self,
-        term: &Term,
-        fonts: &mut FontSet,
-        config: &Config,
-        padding: f32,
-        focused: bool,
-    ) -> bool {
+    fn build(&mut self, term: &Term, fonts: &mut FontSet, config: &Config, frame: &Frame) -> bool {
         self.backgrounds.clear();
         self.foregrounds.clear();
 
+        let colors = ColorTable::new(term, config);
         let palette = &config.palette;
         let m = fonts.metrics();
         let (cw, ch) = (m.width as f32, m.height as f32);
-        let default_bg = palette.background;
+        let padding = frame.padding;
+        let default_bg = colors.table[COLOR_BG];
+        self.clear_color = default_bg;
+        let cursor_color = colors.table[COLOR_CURSOR];
+        let selection = term.selection_spans();
 
         let cursor = term.cursor();
-        let show_cursor = term.modes().cursor_visible && term.display_offset() == 0;
+        let modes = term.modes();
+        let show_cursor = modes.cursor_visible
+            && term.display_offset() == 0
+            && (!modes.cursor_blink || frame.cursor_blink_on || !frame.focused);
+        // A block cursor inverts the cell; other shapes are drawn on top.
+        let block_cursor = show_cursor && frame.focused && modes.cursor_shape == CursorShape::Block;
 
         for y in 0..term.rows() {
             let row = term.visible_row(y);
             let py = padding + y as f32 * ch;
+            let selected = selection.row(y);
             for (x, cell) in row.cells.iter().enumerate() {
                 if cell.flags.contains(Flags::WIDE_SPACER) {
                     continue;
@@ -209,35 +231,40 @@ impl Renderer {
                     1.0
                 };
 
-                let (mut fg, mut bg) = resolve_colors(cell.fg, cell.bg, cell.flags, config);
-                let is_cursor = show_cursor && cursor.y == y && cursor.x == x;
-                if is_cursor && focused {
+                let (mut fg, mut bg) = colors.resolve(cell.fg, cell.bg, cell.flags);
+                if selected.as_ref().is_some_and(|r| r.contains(&x)) {
+                    bg = palette.selection_background;
+                    if let Some(sfg) = palette.selection_foreground {
+                        fg = sfg;
+                    }
+                }
+                let is_cursor = cursor.y == y && cursor.x == x;
+                if block_cursor && is_cursor {
                     fg = palette.cursor_text;
-                    bg = palette.cursor;
+                    bg = cursor_color;
                 }
 
                 if bg != default_bg {
                     self.backgrounds.push(rect(px, py, cw * span, ch, bg));
                 }
-                if is_cursor && !focused {
-                    let t = m.stroke_thickness as f32;
-                    let c = palette.cursor;
-                    let w = cw * span;
-                    self.backgrounds.push(rect(px, py, w, t, c));
-                    self.backgrounds.push(rect(px, py + ch - t, w, t, c));
-                    self.backgrounds.push(rect(px, py, t, ch, c));
-                    self.backgrounds.push(rect(px + w - t, py, t, ch, c));
+                if show_cursor && is_cursor && !block_cursor {
+                    self.push_cursor(
+                        px,
+                        py,
+                        cw * span,
+                        &m,
+                        modes.cursor_shape,
+                        frame.focused,
+                        cursor_color,
+                    );
                 }
 
                 if cell.flags.contains(Flags::UNDERLINE) {
-                    let t = m.stroke_thickness as f32;
-                    self.foregrounds.push(rect(
-                        px,
-                        py + m.underline_position as f32,
-                        cw * span,
-                        t,
-                        fg,
-                    ));
+                    let color = match term.underline_color(cell) {
+                        Some(c) if !(block_cursor && is_cursor) => colors.color(c),
+                        _ => fg,
+                    };
+                    self.push_underline(cell.flags.underline_style(), px, py, cw * span, &m, color);
                 }
                 if cell.flags.contains(Flags::STRIKE) {
                     let t = m.stroke_thickness as f32;
@@ -250,19 +277,208 @@ impl Renderer {
                     ));
                 }
 
-                if cell.ch == ' ' || cell.flags.contains(Flags::HIDDEN) {
+                if cell.flags.contains(Flags::HIDDEN) {
                     continue;
                 }
                 let bold = cell.flags.contains(Flags::BOLD);
-                let Some(glyph) = (match self.glyph(fonts, cell.ch, bold) {
-                    Ok(g) => g,
-                    Err(()) => return false,
-                }) else {
-                    continue;
-                };
-                self.foregrounds
-                    .push(place_glyph(&glyph, px, py, cw * span, &m, fg));
+                match term.cluster(cell) {
+                    None if cell.ch == ' ' => {}
+                    None => {
+                        if !self.push_glyph(fonts, cell.ch, bold, px, py, cw * span, &m, fg) {
+                            return false;
+                        }
+                    }
+                    Some(cluster) => {
+                        // Base character, then each combining mark over it.
+                        let mut chars = cluster.chars();
+                        let base = chars.next().unwrap_or(' ');
+                        if !self.push_glyph(fonts, base, bold, px, py, cw * span, &m, fg) {
+                            return false;
+                        }
+                        for mark in chars {
+                            if !self.push_mark(fonts, mark, bold, px, py, cw * span, &m, fg) {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        if let Some(text) = frame.preedit.filter(|t| !t.is_empty()) {
+            if !self.push_preedit(fonts, text, term, &m, frame, &colors) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_cursor(
+        &mut self,
+        px: f32,
+        py: f32,
+        w: f32,
+        m: &CellMetrics,
+        shape: CursorShape,
+        focused: bool,
+        c: Rgb,
+    ) {
+        let ch = m.height as f32;
+        // Thick enough to see at any DPI.
+        let t = (m.stroke_thickness as f32 * 2.0).max(2.0);
+        if !focused {
+            let t = m.stroke_thickness as f32;
+            self.backgrounds.push(rect(px, py, w, t, c));
+            self.backgrounds.push(rect(px, py + ch - t, w, t, c));
+            self.backgrounds.push(rect(px, py, t, ch, c));
+            self.backgrounds.push(rect(px + w - t, py, t, ch, c));
+            return;
+        }
+        match shape {
+            CursorShape::Bar => self.foregrounds.push(rect(px, py, t, ch, c)),
+            CursorShape::Underline => self.foregrounds.push(rect(px, py + ch - t, w, t, c)),
+            CursorShape::Block => self.backgrounds.push(rect(px, py, w, ch, c)),
+        }
+    }
+
+    /// Queue the glyph for `c` with its pen at (`px`, `py`). False when the
+    /// atlas overflowed.
+    #[allow(clippy::too_many_arguments)]
+    fn push_glyph(
+        &mut self,
+        fonts: &mut FontSet,
+        c: char,
+        bold: bool,
+        px: f32,
+        py: f32,
+        cell_w: f32,
+        m: &CellMetrics,
+        fg: Rgb,
+    ) -> bool {
+        match self.glyph(fonts, c, bold) {
+            Ok(Some(glyph)) => {
+                self.foregrounds
+                    .push(place_glyph(&glyph, px, py, cell_w, m, fg));
+                true
+            }
+            Ok(None) => true,
+            Err(()) => false,
+        }
+    }
+
+    /// Underline of `style` under the cell(s) at `px .. px + w`.
+    fn push_underline(
+        &mut self,
+        style: UnderlineStyle,
+        px: f32,
+        py: f32,
+        w: f32,
+        m: &CellMetrics,
+        color: Rgb,
+    ) {
+        let t = m.stroke_thickness.max(1) as f32;
+        let (ch, cw) = (m.height as f32, m.width as f32);
+        let upos = (m.underline_position as f32).min(ch - t);
+        let deco = |kind, y: f32, h: f32, period: f32| Instance {
+            rect: [px, py + y, w, h],
+            uv: [t, period, h, 0.0],
+            color: to_rgba(color),
+            kind,
+        };
+        let instance = match style {
+            UnderlineStyle::None => return,
+            UnderlineStyle::Single => rect(px, py + upos, w, t, color),
+            UnderlineStyle::Double => {
+                let top = upos.min(ch - 3.0 * t).max(0.0);
+                self.foregrounds.push(rect(px, py + top, w, t, color));
+                rect(px, py + top + 2.0 * t, w, t, color)
+            }
+            UnderlineStyle::Curly => {
+                // One wave per cell, centered on the underline position.
+                let h = (4.0 * t).min(ch);
+                let top = (upos + t / 2.0 - h / 2.0).clamp(0.0, ch - h);
+                deco(KIND_CURLY, top, h, cw)
+            }
+            UnderlineStyle::Dotted => deco(KIND_DOTTED, upos, t, (2.0 * t).max(4.0)),
+            UnderlineStyle::Dashed => deco(KIND_DASHED, upos, t, cw),
+        };
+        self.foregrounds.push(instance);
+    }
+
+    /// A combining mark over the base glyph in `px .. px + cell_w`. Fonts
+    /// draw marks two ways: zero-advance glyphs hanging left of the pen
+    /// (negative bearing, meant to follow the base glyph), or monospace
+    /// "spacing" glyphs drawn inside their own cell. Both land on the base.
+    #[allow(clippy::too_many_arguments)]
+    fn push_mark(
+        &mut self,
+        fonts: &mut FontSet,
+        c: char,
+        bold: bool,
+        px: f32,
+        py: f32,
+        cell_w: f32,
+        m: &CellMetrics,
+        fg: Rgb,
+    ) -> bool {
+        match self.glyph(fonts, c, bold) {
+            // Emoji sequences (skin tones, ZWJ) need shaping to compose;
+            // until then the base emoji stands alone.
+            Ok(Some(glyph)) if glyph.is_color => true,
+            Ok(Some(glyph)) => {
+                let pen = if glyph.left < 0.0 { px + cell_w } else { px };
+                self.foregrounds
+                    .push(place_glyph(&glyph, pen, py, 0.0, m, fg));
+                true
+            }
+            Ok(None) => true,
+            Err(()) => false,
+        }
+    }
+
+    /// IME composition text over the cells starting at the cursor (wrapping
+    /// to the next row at the right edge), underlined.
+    fn push_preedit(
+        &mut self,
+        fonts: &mut FontSet,
+        text: &str,
+        term: &Term,
+        m: &CellMetrics,
+        frame: &Frame,
+        colors: &ColorTable,
+    ) -> bool {
+        use unicode_width::UnicodeWidthChar;
+        let (cw, ch) = (m.width as f32, m.height as f32);
+        let cols = term.cols();
+        let cursor = term.cursor();
+        let (mut x, mut y) = (cursor.x, cursor.y);
+        let fg = colors.table[COLOR_FG];
+        let bg = colors.table[COLOR_BG];
+        let t = m.stroke_thickness as f32;
+        for c in text.chars() {
+            let w = c.width().unwrap_or(0);
+            if w == 0 {
+                continue;
+            }
+            if x + w > cols {
+                x = 0;
+                y += 1;
+            }
+            if y >= term.rows() {
+                break;
+            }
+            let px = frame.padding + x as f32 * cw;
+            let py = frame.padding + y as f32 * ch;
+            let wpx = cw * w as f32;
+            // Opaque background so the text underneath does not show through.
+            self.foregrounds.push(rect(px, py, wpx, ch, bg));
+            if !self.push_glyph(fonts, c, false, px, py, wpx, m, fg) {
+                return false;
+            }
+            self.foregrounds
+                .push(rect(px, py + m.underline_position as f32, wpx, t, fg));
+            x += w;
         }
         true
     }
@@ -279,6 +495,11 @@ impl Renderer {
             && let Some(hit) = self.ascii[bold as usize][c as usize]
         {
             return Ok(hit);
+        }
+        if !c.is_ascii()
+            && let Some(entry) = self.sprite(fonts, c)
+        {
+            return entry;
         }
         let entry = match fonts.lookup(c) {
             None => None,
@@ -298,6 +519,30 @@ impl Renderer {
             self.ascii[bold as usize][c as usize] = Some(entry);
         }
         Ok(entry)
+    }
+
+    /// `Some` if `c` is drawn by [`sprites`] (cached like font glyphs).
+    fn sprite(&mut self, fonts: &FontSet, c: char) -> Option<Result<Option<GlyphEntry>, ()>> {
+        if let Some(&e) = self.sprites.get(&c) {
+            return Some(Ok(e));
+        }
+        let m = fonts.metrics();
+        let data = sprites::draw(c, m.width, m.height, m.stroke_thickness)?;
+        let Some(uv) = self.mask.upload(&self.gl, m.width, m.height, &data) else {
+            self.overflow = Some(Kind::Mask);
+            return Some(Err(()));
+        };
+        // Covers the whole cell: top-left at the cell's top-left.
+        let e = Some(GlyphEntry {
+            uv,
+            width: m.width as f32,
+            height: m.height as f32,
+            left: 0.0,
+            top: m.baseline as f32,
+            is_color: false,
+        });
+        self.sprites.insert(c, e);
+        Some(Ok(e))
     }
 
     fn upload(
@@ -354,12 +599,12 @@ impl Renderer {
     }
 
     /// Draw the prepared frame.
-    pub fn render(&mut self, background: Rgb) -> Result<(), String> {
+    pub fn render(&mut self) -> Result<(), String> {
         self.finish_link()?;
         let gl = &self.gl;
         let count = self.backgrounds.len() + self.foregrounds.len();
         unsafe {
-            let [r, g, b, _] = to_rgba(background);
+            let [r, g, b, _] = to_rgba(self.clear_color);
             gl.clear_color(r, g, b, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if count == 0 {
@@ -470,32 +715,67 @@ fn place_glyph(
     }
 }
 
-fn resolve_colors(fg: Color, bg: Color, flags: Flags, config: &Config) -> (Rgb, Rgb) {
-    let p = &config.palette;
-    let bold = flags.contains(Flags::BOLD);
-    let mut fg = match fg {
-        Color::Default => p.foreground,
-        // Bold text uses the bright variant of the 8 basic colors.
-        Color::Indexed(i) if bold && i < 8 => p.ansi[i as usize + 8],
-        Color::Indexed(i) => p.indexed(i),
-        Color::Rgb(r, g, b) => Rgb(r, g, b),
-    };
-    let mut bg = match bg {
-        Color::Default => p.background,
-        Color::Indexed(i) => p.indexed(i),
-        Color::Rgb(r, g, b) => Rgb(r, g, b),
-    };
-    if flags.contains(Flags::DIM) {
-        fg = Rgb(
-            ((fg.0 as u16 * 2 + bg.0 as u16) / 3) as u8,
-            ((fg.1 as u16 * 2 + bg.1 as u16) / 3) as u8,
-            ((fg.2 as u16 * 2 + bg.2 as u16) / 3) as u8,
-        );
+/// The 256-color palette plus default foreground, background and cursor for
+/// one frame: the configured colors with the application's overrides
+/// (OSC 4 / 10 / 11 / 12) applied.
+struct ColorTable {
+    table: [Rgb; COLOR_COUNT],
+}
+
+impl ColorTable {
+    fn new(term: &Term, config: &Config) -> Self {
+        let p = &config.palette;
+        let mut table = [Rgb(0, 0, 0); COLOR_COUNT];
+        for (i, slot) in table.iter_mut().enumerate().take(256) {
+            *slot = p.indexed(i as u8);
+        }
+        table[COLOR_FG] = p.foreground;
+        table[COLOR_BG] = p.background;
+        table[COLOR_CURSOR] = p.cursor;
+        for (i, slot) in table.iter_mut().enumerate() {
+            if let Some([r, g, b]) = term.color_override(i) {
+                *slot = Rgb(r, g, b);
+            }
+        }
+        Self { table }
     }
-    if flags.contains(Flags::REVERSE) {
-        std::mem::swap(&mut fg, &mut bg);
+
+    /// A color as a foreground, without the bold / dim adjustments.
+    fn color(&self, c: Color) -> Rgb {
+        match c {
+            Color::Default => self.table[COLOR_FG],
+            Color::Indexed(i) => self.table[i as usize],
+            Color::Rgb(r, g, b) => Rgb(r, g, b),
+        }
     }
-    (fg, bg)
+
+    fn resolve(&self, fg: Color, bg: Color, flags: Flags) -> (Rgb, Rgb) {
+        let t = &self.table;
+        let bold = flags.contains(Flags::BOLD);
+        let mut fg = match fg {
+            Color::Default => t[COLOR_FG],
+            // Bold text uses the bright variant of the 8 basic colors.
+            Color::Indexed(i) if bold && i < 8 => t[i as usize + 8],
+            Color::Indexed(i) => t[i as usize],
+            Color::Rgb(r, g, b) => Rgb(r, g, b),
+        };
+        let mut bg = match bg {
+            Color::Default => t[COLOR_BG],
+            Color::Indexed(i) => t[i as usize],
+            Color::Rgb(r, g, b) => Rgb(r, g, b),
+        };
+        if flags.contains(Flags::DIM) {
+            fg = Rgb(
+                ((fg.0 as u16 * 2 + bg.0 as u16) / 3) as u8,
+                ((fg.1 as u16 * 2 + bg.1 as u16) / 3) as u8,
+                ((fg.2 as u16 * 2 + bg.2 as u16) / 3) as u8,
+            );
+        }
+        if flags.contains(Flags::REVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        (fg, bg)
+    }
 }
 
 const VERTEX_SHADER: &str = r#"
@@ -509,6 +789,10 @@ uniform vec2 u_viewport;
 out vec2 v_uv;
 out vec4 v_color;
 flat out int v_kind;
+// Decorations: position inside the rect and in the window, and parameters.
+out vec2 v_local;
+out float v_x;
+flat out vec4 v_param;
 
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
@@ -516,6 +800,9 @@ void main() {
     v_uv = mix(a_uv.xy, a_uv.zw, corner);
     v_color = a_color;
     v_kind = int(a_kind);
+    v_local = corner * a_rect.zw;
+    v_x = px.x;
+    v_param = a_uv;
     vec2 ndc = px / u_viewport * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
 }
@@ -525,6 +812,9 @@ const FRAGMENT_SHADER: &str = r#"
 in vec2 v_uv;
 in vec4 v_color;
 flat in int v_kind;
+in vec2 v_local;
+in float v_x;
+flat in vec4 v_param;
 
 uniform sampler2D u_mask;
 uniform sampler2D u_color;
@@ -536,8 +826,27 @@ void main() {
         o_color = v_color;
     } else if (v_kind == 1) {
         o_color = vec4(v_color.rgb, v_color.a * texture(u_mask, v_uv).r);
-    } else {
+    } else if (v_kind == 2) {
         o_color = texture(u_color, v_uv);
+    } else {
+        // v_param: thickness, period, rect height.
+        float t = v_param.x;
+        float period = v_param.y;
+        float a;
+        if (v_kind == 3) {
+            // Curly underline: antialiased sine, distance measured across the curve.
+            float h = v_param.z;
+            float amp = (h - t) * 0.5;
+            float k = 6.28318531 / period;
+            float yc = h * 0.5 - amp * sin(v_x * k);
+            float slope = amp * k * cos(v_x * k);
+            float d = abs(v_local.y - yc) / sqrt(1.0 + slope * slope);
+            a = clamp(t * 0.5 + 0.5 - d, 0.0, 1.0);
+        } else {
+            // Dotted / dashed: on for the first half of each period.
+            a = mod(v_x, period) < period * 0.5 ? 1.0 : 0.0;
+        }
+        o_color = vec4(v_color.rgb, v_color.a * a);
     }
 }
 "#;

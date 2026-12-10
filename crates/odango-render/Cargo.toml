@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 glow = "0.18.0"
+unicode-width = "0.2.3"
 odango-term = { path = "../odango-term" }
 odango-font = { path = "../odango-font" }
 odango-config = { path = "../odango-config" }

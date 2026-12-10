@@ -133,9 +133,11 @@ impl Grid {
         let old = self.rows.len();
         let mut shifted = 0;
         if rows < old {
-            // Push lines above the cursor into scrollback first, then drop from the bottom.
+            // Drop the lines below the cursor first, then push lines from
+            // the top into scrollback so the cursor line stays visible.
             let excess = old - rows;
-            shifted = excess.min(cursor_y);
+            let below = old - 1 - cursor_y.min(old - 1);
+            shifted = excess - excess.min(below);
             for _ in 0..shifted {
                 let row = self.rows.pop_front().unwrap();
                 self.push_scrollback(row);

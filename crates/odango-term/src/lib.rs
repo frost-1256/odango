@@ -5,9 +5,15 @@
 
 mod cell;
 mod grid;
+mod osc;
 pub mod parser;
+mod selection;
 mod term;
 
-pub use cell::{Cell, Color, Flags};
+pub use cell::{Cell, Color, Flags, UnderlineStyle};
 pub use grid::Row;
-pub use term::{Cursor, Modes, Term};
+pub use selection::{Point, SelectionKind, SelectionSpans};
+pub use term::{
+    COLOR_BG, COLOR_COUNT, COLOR_CURSOR, COLOR_FG, ClipboardRequest, Cursor, CursorShape, Modes,
+    MouseEncoding, MouseMode, Term,
+};

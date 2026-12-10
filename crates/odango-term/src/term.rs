@@ -1,11 +1,27 @@
+use std::collections::HashMap;
+
 use crate::parser::{Handler, Params, Parser};
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Cell, Color, Flags};
+use crate::cell::{Cell, CellTemplate, Color, Flags, UnderlineStyle};
 use crate::grid::{Grid, Row};
+use crate::osc;
+use crate::selection::Selection;
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const TAB_WIDTH: usize = 8;
+/// Depth limit of the kitty keyboard flag stacks.
+const KITTY_STACK_MAX: usize = 16;
+/// First code point used for interned grapheme clusters (Supplementary
+/// Private Use Area-B). A cell holds one when it has [`Flags::CLUSTER`].
+const CLUSTER_BASE: u32 = 0x10_0000;
+const CLUSTER_MAX: u32 = 0xfffd;
+
+/// Indices into the dynamic color table beyond the 256 palette entries.
+pub const COLOR_FG: usize = 256;
+pub const COLOR_BG: usize = 257;
+pub const COLOR_CURSOR: usize = 258;
+pub const COLOR_COUNT: usize = 259;
 
 /// Cursor position and pen (current SGR attributes).
 #[derive(Clone, Copy, Debug, Default)]
@@ -15,6 +31,47 @@ pub struct Cursor {
     pub pen: Cell,
     /// A character was written in the last column; the next print wraps first.
     pub wrap_pending: bool,
+    /// G0/G1 designations (true = DEC special graphics) and the active set.
+    pub charsets: [bool; 2],
+    pub shift_out: bool,
+    /// DECOM: cursor addressing relative to the scroll region.
+    pub origin: bool,
+}
+
+/// Which mouse events the application wants reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    #[default]
+    Off,
+    /// 9: presses only.
+    X10,
+    /// 1000: presses and releases.
+    Click,
+    /// 1002: plus motion while a button is held.
+    Drag,
+    /// 1003: plus all motion.
+    Motion,
+}
+
+/// How mouse reports are encoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseEncoding {
+    #[default]
+    X10,
+    /// 1005
+    Utf8,
+    /// 1006
+    Sgr,
+    /// 1015
+    Urxvt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Bar,
 }
 
 /// Terminal modes that the frontend needs to know about.
@@ -23,9 +80,23 @@ pub struct Modes {
     pub cursor_visible: bool,
     /// DECCKM: arrow keys send `ESC O x` instead of `ESC [ x`.
     pub app_cursor: bool,
+    /// DECKPAM: the keypad sends application sequences.
+    pub app_keypad: bool,
     pub autowrap: bool,
+    /// IRM: printing shifts the rest of the line right.
+    pub insert: bool,
     pub bracketed_paste: bool,
     pub alt_screen: bool,
+    /// 1004: send `CSI I` / `CSI O` on focus changes.
+    pub focus_events: bool,
+    /// 2026: the application is mid-update; hold drawing until it ends.
+    pub synchronized: bool,
+    pub mouse: MouseMode,
+    pub mouse_encoding: MouseEncoding,
+    pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
+    /// Kitty keyboard protocol flags in effect (top of the stack).
+    pub kitty_keyboard: u8,
 }
 
 impl Default for Modes {
@@ -33,23 +104,40 @@ impl Default for Modes {
         Self {
             cursor_visible: true,
             app_cursor: false,
+            app_keypad: false,
             autowrap: true,
+            insert: false,
             bracketed_paste: false,
             alt_screen: false,
+            focus_events: false,
+            synchronized: false,
+            mouse: MouseMode::Off,
+            mouse_encoding: MouseEncoding::X10,
+            cursor_shape: CursorShape::Block,
+            cursor_blink: false,
+            kitty_keyboard: 0,
         }
     }
+}
+
+/// A request from the application to set a clipboard (OSC 52).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardRequest {
+    /// The primary selection rather than the clipboard.
+    pub primary: bool,
+    pub text: String,
 }
 
 /// The terminal: parser + screen state.
 pub struct Term {
     parser: Parser,
-    state: State,
+    pub(crate) state: State,
 }
 
 pub(crate) struct State {
-    cols: usize,
-    rows: usize,
-    grid: Grid,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) grid: Grid,
     /// Primary screen saved while the alternate screen is active.
     saved_primary: Option<(Grid, Cursor)>,
     cursor: Cursor,
@@ -62,8 +150,27 @@ pub(crate) struct State {
     title_changed: bool,
     /// Bytes to send back to the application (DSR / DA replies).
     responses: Vec<u8>,
-    display_offset: usize,
-    dirty: bool,
+    pub(crate) display_offset: usize,
+    pub(crate) dirty: bool,
+    pub(crate) selection: Option<Selection>,
+    /// Interned grapheme clusters (base + combining marks).
+    clusters: Vec<String>,
+    cluster_ids: HashMap<String, u32>,
+    /// Kitty keyboard flag stacks for the primary and alternate screens.
+    kitty_stacks: [Vec<u8>; 2],
+    /// Cell whose grapheme ends in a zero-width joiner, so the next emoji
+    /// joins it. Kept here to spare every printed character a cell lookup.
+    zwj_at: Option<(usize, usize)>,
+    /// RGB underline colors referenced by `Cell::ul`.
+    underline_colors: Vec<[u8; 3]>,
+    underline_color_ids: HashMap<[u8; 3], u16>,
+    /// Colors set by the application (OSC 4/10/11/12), by table index.
+    color_overrides: Box<[Option<[u8; 3]>; COLOR_COUNT]>,
+    /// The frontend's colors, reported for queries that have no override.
+    default_colors: Box<[[u8; 3]; COLOR_COUNT]>,
+    clipboard: Vec<ClipboardRequest>,
+    bell: bool,
+    cwd: Option<String>,
 }
 
 impl Term {
@@ -88,6 +195,18 @@ impl Term {
                 responses: Vec::new(),
                 display_offset: 0,
                 dirty: true,
+                selection: None,
+                clusters: Vec::new(),
+                cluster_ids: HashMap::new(),
+                kitty_stacks: [Vec::new(), Vec::new()],
+                zwj_at: None,
+                underline_colors: Vec::new(),
+                underline_color_ids: HashMap::new(),
+                color_overrides: Box::new([None; COLOR_COUNT]),
+                default_colors: Box::new(xterm_colors()),
+                clipboard: Vec::new(),
+                bell: false,
+                cwd: None,
             },
         }
     }
@@ -145,6 +264,16 @@ impl Term {
         }
     }
 
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        let s = &mut self.state;
+        s.grid.scrollback_limit = limit;
+        let excess = s.grid.scrollback.len().saturating_sub(limit);
+        s.grid.scrollback.drain(..excess);
+        s.display_offset = s.display_offset.min(s.grid.scrollback.len());
+        s.selection = None;
+        s.dirty = true;
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -169,6 +298,7 @@ impl Term {
         s.scroll_bottom = rows - 1;
         s.tabs = default_tabs(cols);
         s.display_offset = s.display_offset.min(s.grid.scrollback.len());
+        s.selection = None;
         s.dirty = true;
     }
 
@@ -194,10 +324,108 @@ impl Term {
             None
         }
     }
+
+    /// Clipboard writes requested by the application (OSC 52) since the last call.
+    pub fn take_clipboard_requests(&mut self) -> Vec<ClipboardRequest> {
+        std::mem::take(&mut self.state.clipboard)
+    }
+
+    /// Whether the bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.state.bell)
+    }
+
+    /// Working directory reported by the shell (OSC 7, a `file://` URL).
+    pub fn cwd(&self) -> Option<&str> {
+        self.state.cwd.as_deref()
+    }
+
+    /// The full text of a cell: its grapheme cluster if it has combining
+    /// marks, otherwise `None` (use `cell.ch`).
+    /// The underline color of `cell` (SGR 58); `None` = the text color.
+    pub fn underline_color(&self, cell: &Cell) -> Option<Color> {
+        match cell.ul {
+            0 => None,
+            n @ 1..=256 => Some(Color::Indexed((n - 1) as u8)),
+            n => {
+                let [r, g, b] = *self.state.underline_colors.get(n as usize - 257)?;
+                Some(Color::Rgb(r, g, b))
+            }
+        }
+    }
+
+    pub fn cluster(&self, cell: &Cell) -> Option<&str> {
+        if !cell.flags.contains(Flags::CLUSTER) {
+            return None;
+        }
+        let id = (cell.ch as u32).checked_sub(CLUSTER_BASE)?;
+        self.state.clusters.get(id as usize).map(String::as_str)
+    }
+
+    /// A color the application set (OSC 4/10/11/12), by table index:
+    /// 0–255 palette, then [`COLOR_FG`], [`COLOR_BG`], [`COLOR_CURSOR`].
+    pub fn color_override(&self, index: usize) -> Option<[u8; 3]> {
+        self.state.color_overrides.get(index).copied().flatten()
+    }
+
+    /// The frontend's colors, reported when the application queries a color
+    /// it has not set.
+    pub fn set_default_colors(&mut self, colors: [[u8; 3]; COLOR_COUNT]) {
+        *self.state.default_colors = colors;
+    }
 }
 
 fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|i| i % TAB_WIDTH == 0).collect()
+}
+
+/// xterm's default colors, used until the frontend provides its own.
+fn xterm_colors() -> [[u8; 3]; COLOR_COUNT] {
+    const ANSI: [[u8; 3]; 16] = [
+        [0, 0, 0],
+        [205, 0, 0],
+        [0, 205, 0],
+        [205, 205, 0],
+        [0, 0, 238],
+        [205, 0, 205],
+        [0, 205, 205],
+        [229, 229, 229],
+        [127, 127, 127],
+        [255, 0, 0],
+        [0, 255, 0],
+        [255, 255, 0],
+        [92, 92, 255],
+        [255, 0, 255],
+        [0, 255, 255],
+        [255, 255, 255],
+    ];
+    let mut c = [[0u8; 3]; COLOR_COUNT];
+    c[..16].copy_from_slice(&ANSI);
+    for (i, slot) in c.iter_mut().enumerate().take(232).skip(16) {
+        let i = i - 16;
+        let level = |v: usize| if v == 0 { 0 } else { (55 + v * 40) as u8 };
+        *slot = [level(i / 36), level((i / 6) % 6), level(i % 6)];
+    }
+    for (i, slot) in c.iter_mut().enumerate().take(256).skip(232) {
+        let v = (8 + (i - 232) * 10) as u8;
+        *slot = [v, v, v];
+    }
+    c[COLOR_FG] = [229, 229, 229];
+    c[COLOR_BG] = [0, 0, 0];
+    c[COLOR_CURSOR] = [229, 229, 229];
+    c
+}
+
+/// DEC special graphics (`ESC ( 0`): line drawing for `_` and `` ` ``..`~`.
+fn dec_graphics(c: char) -> char {
+    const TABLE: &[char; 32] = &[
+        ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻',
+        '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+    ];
+    match c {
+        '_'..='~' => TABLE[c as usize - '_' as usize],
+        _ => c,
+    }
 }
 
 impl State {
@@ -209,6 +437,15 @@ impl State {
     #[inline]
     fn row_mut(&mut self, y: usize) -> &mut Row {
         &mut self.grid.rows[y]
+    }
+
+    /// Top and bottom rows the cursor may address (DECOM).
+    fn addressable(&self) -> (usize, usize) {
+        if self.cursor.origin {
+            (self.scroll_top, self.scroll_bottom)
+        } else {
+            (0, self.rows - 1)
+        }
     }
 
     fn linefeed(&mut self) {
@@ -234,9 +471,14 @@ impl State {
         let blank = self.blank();
         self.grid
             .scroll_up(self.scroll_top, self.scroll_bottom, n, blank, save);
-        if save && self.display_offset > 0 {
-            // Keep the scrolled-back view anchored to the same content.
-            self.display_offset = (self.display_offset + n).min(self.grid.scrollback.len());
+        if save {
+            if self.display_offset > 0 {
+                // Keep the scrolled-back view anchored to the same content.
+                self.display_offset = (self.display_offset + n).min(self.grid.scrollback.len());
+            }
+            self.selection_scrolled(n);
+        } else {
+            self.selection = None;
         }
     }
 
@@ -244,6 +486,7 @@ impl State {
         let blank = self.blank();
         self.grid
             .scroll_down(self.scroll_top, self.scroll_bottom, n, blank);
+        self.selection = None;
     }
 
     fn goto(&mut self, x: usize, y: usize) {
@@ -252,12 +495,135 @@ impl State {
         self.cursor.wrap_pending = false;
     }
 
-    fn put_char(&mut self, c: char) {
-        let width = c.width().unwrap_or(0);
-        if width == 0 {
-            // Combining characters are not supported in the prototype.
-            return;
+    /// Absolute positioning (CUP, VPA), relative to the scroll region in origin mode.
+    fn goto_origin(&mut self, x: usize, y: usize) {
+        let (top, bottom) = self.addressable();
+        self.goto(x, (top + y).min(bottom));
+    }
+
+    /// Intern `s` as a grapheme cluster; `None` when the table is full.
+    fn intern_cluster(&mut self, s: String) -> Option<char> {
+        let id = match self.cluster_ids.get(&s) {
+            Some(&id) => id,
+            None => {
+                let id = self.clusters.len() as u32;
+                if id > CLUSTER_MAX {
+                    return None;
+                }
+                self.clusters.push(s.clone());
+                self.cluster_ids.insert(s, id);
+                id
+            }
+        };
+        char::from_u32(CLUSTER_BASE + id)
+    }
+
+    /// Append a zero-width character (combining mark, ZWJ, variation selector)
+    /// to the character before the cursor.
+    /// The cell the last printed character went into (the start of a wide
+    /// character), if there is one.
+    fn previous_cell(&self) -> Option<(usize, usize)> {
+        let (mut x, y) = (self.cursor.x, self.cursor.y);
+        if !self.cursor.wrap_pending {
+            x = x.checked_sub(1)?;
         }
+        if self.grid.rows[y].cells[x]
+            .flags
+            .contains(Flags::WIDE_SPACER)
+            && x > 0
+        {
+            x -= 1;
+        }
+        Some((x, y))
+    }
+
+    /// Whether `c` continues the grapheme in the previous cell even though it
+    /// has a width of its own: emoji skin tones, and anything after a
+    /// zero-width joiner (👩‍💻).
+    fn joins_previous(&self, c: char) -> bool {
+        is_emoji_modifier(c) || self.zwj_at.is_some() && self.zwj_at == self.previous_cell()
+    }
+
+    fn cluster_text(&self, cell: Cell) -> Option<&str> {
+        let id = (cell.ch as u32).wrapping_sub(CLUSTER_BASE) as usize;
+        self.clusters.get(id).map(String::as_str)
+    }
+
+    /// Append `c` to the grapheme in the previous cell; false if there is
+    /// nothing to attach it to.
+    fn combine(&mut self, c: char) -> bool {
+        let Some((x, y)) = self.previous_cell() else {
+            return false;
+        };
+        let cell = self.grid.rows[y].cells[x];
+        if cell.ch == ' ' && !cell.flags.contains(Flags::CLUSTER) {
+            return false;
+        }
+        let mut text = match cell.flags.contains(Flags::CLUSTER) {
+            true => match self.cluster_text(cell) {
+                Some(s) => s.to_owned(),
+                None => return false,
+            },
+            false => cell.ch.to_string(),
+        };
+        text.push(c);
+        if let Some(ch) = self.intern_cluster(text) {
+            let cell = &mut self.grid.rows[y].cells[x];
+            cell.ch = ch;
+            cell.flags.insert(Flags::CLUSTER);
+            self.zwj_at = (c == '\u{200D}').then_some((x, y));
+        }
+        true
+    }
+
+    /// Insert mode: shift the rest of the line right to make room.
+    #[cold]
+    fn insert_for(&mut self, width: usize) {
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        let blank = self.blank();
+        let cols = self.cols;
+        let row = self.row_mut(y);
+        row.touch(cols);
+        row.cells[x..].rotate_right(width);
+        row.cells[x..x + width].fill(blank);
+        // A wide character pushed half off the edge is cut.
+        if row.cells[cols - 1].flags.contains(Flags::WIDE) {
+            row.cells[cols - 1] = blank;
+        }
+    }
+
+    /// A character with a width of its own that may still belong to the
+    /// previous grapheme (see [`State::joins_previous`]); `true` if joined.
+    #[cold]
+    fn join_wide(&mut self, c: char) -> bool {
+        if self.joins_previous(c) && self.combine(c) {
+            return true;
+        }
+        self.zwj_at = None;
+        false
+    }
+
+    fn put_char(&mut self, c: char) {
+        // The DEC line drawing set only remaps ASCII.
+        let c = if c.is_ascii() && self.cursor.charsets[self.cursor.shift_out as usize] {
+            dec_graphics(c)
+        } else {
+            c
+        };
+        let width = match c.width() {
+            // Control characters print nothing.
+            None => return,
+            Some(0) => {
+                self.combine(c);
+                return;
+            }
+            Some(w) => {
+                if (self.zwj_at.is_some() || is_emoji_modifier(c)) && self.join_wide(c) {
+                    return;
+                }
+                w
+            }
+        };
 
         if self.cursor.wrap_pending && self.modes.autowrap {
             self.row_mut(self.cursor.y).wrapped = true;
@@ -279,6 +645,10 @@ impl State {
             } else {
                 self.cursor.x = self.cols - 2;
             }
+        }
+
+        if self.modes.insert {
+            self.insert_for(width);
         }
 
         let (x, y) = (self.cursor.x, self.cursor.y);
@@ -304,6 +674,7 @@ impl State {
             fg: pen.fg,
             bg: pen.bg,
             flags,
+            ul: pen.ul,
         };
         if width == 2 {
             let mut spacer_flags = pen.flags.intersection(Flags::STYLE_MASK);
@@ -313,6 +684,7 @@ impl State {
                 fg: pen.fg,
                 bg: pen.bg,
                 flags: spacer_flags,
+                ul: pen.ul,
             };
         }
 
@@ -327,19 +699,23 @@ impl State {
 
     /// Bulk write of printable ASCII (the hot path): fills whole row segments at once.
     fn put_ascii(&mut self, mut s: &[u8]) {
-        if !self.modes.autowrap {
+        if !self.modes.autowrap
+            || self.modes.insert
+            || self.cursor.charsets[self.cursor.shift_out as usize]
+        {
             for &b in s {
                 self.put_char(b as char);
             }
             return;
         }
         let pen = self.cursor.pen;
-        let template = Cell {
-            ch: ' ',
+        let template = CellTemplate::new(Cell {
+            ch: '\0',
             fg: pen.fg,
             bg: pen.bg,
             flags: pen.flags.intersection(Flags::STYLE_MASK),
-        };
+            ul: pen.ul,
+        });
         let cols = self.cols;
         while !s.is_empty() {
             if self.cursor.wrap_pending {
@@ -361,10 +737,7 @@ impl State {
             }
 
             for (cell, &b) in cells[x..end].iter_mut().zip(&s[..n]) {
-                *cell = Cell {
-                    ch: b as char,
-                    ..template
-                };
+                *cell = template.with_ascii(b);
             }
             self.grid.rows[y].touch(end + 1);
 
@@ -414,6 +787,7 @@ impl State {
             3 => {
                 self.grid.scrollback.clear();
                 self.display_offset = 0;
+                self.selection = None;
             }
             _ => {}
         }
@@ -460,6 +834,7 @@ impl State {
         let blank = self.blank();
         self.grid.scroll_down(y, self.scroll_bottom, n, blank);
         self.cursor.x = 0;
+        self.selection = None;
     }
 
     fn delete_lines(&mut self, n: usize) {
@@ -470,6 +845,7 @@ impl State {
         let blank = self.blank();
         self.grid.scroll_up(y, self.scroll_bottom, n, blank, false);
         self.cursor.x = 0;
+        self.selection = None;
     }
 
     fn set_alt_screen(&mut self, on: bool, save_cursor: bool) {
@@ -493,14 +869,45 @@ impl State {
         self.modes.alt_screen = on;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
+        self.selection = None;
+        self.sync_kitty_flags();
+    }
+
+    fn kitty_stack(&mut self) -> &mut Vec<u8> {
+        &mut self.kitty_stacks[self.modes.alt_screen as usize]
+    }
+
+    fn sync_kitty_flags(&mut self) {
+        self.modes.kitty_keyboard = self.kitty_stack().last().copied().unwrap_or(0);
+    }
+
+    fn set_mode(&mut self, mode: u16, on: bool) {
+        if mode == 4 {
+            self.modes.insert = on;
+        }
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) {
+        let mouse = |m| if on { m } else { MouseMode::Off };
+        let encoding = |e| if on { e } else { MouseEncoding::X10 };
         match mode {
             1 => self.modes.app_cursor = on,
+            6 => {
+                self.cursor.origin = on;
+                self.goto_origin(0, 0);
+            }
             7 => self.modes.autowrap = on,
+            9 => self.modes.mouse = mouse(MouseMode::X10),
+            12 => self.modes.cursor_blink = on,
             25 => self.modes.cursor_visible = on,
             47 | 1047 => self.set_alt_screen(on, false),
+            1000 => self.modes.mouse = mouse(MouseMode::Click),
+            1002 => self.modes.mouse = mouse(MouseMode::Drag),
+            1003 => self.modes.mouse = mouse(MouseMode::Motion),
+            1004 => self.modes.focus_events = on,
+            1005 => self.modes.mouse_encoding = encoding(MouseEncoding::Utf8),
+            1006 => self.modes.mouse_encoding = encoding(MouseEncoding::Sgr),
+            1015 => self.modes.mouse_encoding = encoding(MouseEncoding::Urxvt),
             1048 => {
                 if on {
                     self.saved_cursor = Some(self.cursor);
@@ -510,8 +917,92 @@ impl State {
             }
             1049 => self.set_alt_screen(on, true),
             2004 => self.modes.bracketed_paste = on,
+            2026 => self.modes.synchronized = on,
             _ => {}
         }
+    }
+
+    /// DECRQM reply value: 1 set, 2 reset, 0 unknown.
+    fn private_mode_state(&self, mode: u16) -> u8 {
+        let m = &self.modes;
+        let state = match mode {
+            1 => m.app_cursor,
+            6 => self.cursor.origin,
+            7 => m.autowrap,
+            9 => m.mouse == MouseMode::X10,
+            12 => m.cursor_blink,
+            25 => m.cursor_visible,
+            47 | 1047 | 1049 => m.alt_screen,
+            1000 => m.mouse == MouseMode::Click,
+            1002 => m.mouse == MouseMode::Drag,
+            1003 => m.mouse == MouseMode::Motion,
+            1004 => m.focus_events,
+            1005 => m.mouse_encoding == MouseEncoding::Utf8,
+            1006 => m.mouse_encoding == MouseEncoding::Sgr,
+            1015 => m.mouse_encoding == MouseEncoding::Urxvt,
+            2004 => m.bracketed_paste,
+            2026 => m.synchronized,
+            _ => return 0,
+        };
+        if state { 1 } else { 2 }
+    }
+
+    /// DECSTR: soft reset.
+    fn soft_reset(&mut self) {
+        let keep = (self.modes.alt_screen, self.modes.kitty_keyboard);
+        self.modes = Modes {
+            alt_screen: keep.0,
+            kitty_keyboard: keep.1,
+            ..Modes::default()
+        };
+        self.cursor.pen = Cell::default();
+        self.cursor.charsets = [false; 2];
+        self.cursor.shift_out = false;
+        self.cursor.origin = false;
+        self.cursor.wrap_pending = false;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.saved_cursor = None;
+    }
+
+    fn kitty_keyboard(&mut self, marker: u8, args: &[u16]) {
+        match marker {
+            b'?' => {
+                let reply = format!("\x1b[?{}u", self.modes.kitty_keyboard);
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
+            b'>' => {
+                let flags = args.first().copied().unwrap_or(0) as u8 & 0x1f;
+                let stack = self.kitty_stack();
+                if stack.len() == KITTY_STACK_MAX {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+            }
+            b'<' => {
+                let n = arg(args, 0, 1) as usize;
+                let stack = self.kitty_stack();
+                let keep = stack.len().saturating_sub(n);
+                stack.truncate(keep);
+            }
+            b'=' => {
+                let flags = args.first().copied().unwrap_or(0) as u8 & 0x1f;
+                let mode = arg(args, 1, 1);
+                let stack = self.kitty_stack();
+                if stack.is_empty() {
+                    stack.push(0);
+                }
+                let top = stack.last_mut().unwrap();
+                match mode {
+                    1 => *top = flags,
+                    2 => *top |= flags,
+                    3 => *top &= !flags,
+                    _ => {}
+                }
+            }
+            _ => return,
+        }
+        self.sync_kitty_flags();
     }
 
     fn sgr(&mut self, params: &Params) {
@@ -527,24 +1018,26 @@ impl State {
                 1 => pen.flags.insert(Flags::BOLD),
                 2 => pen.flags.insert(Flags::DIM),
                 3 => pen.flags.insert(Flags::ITALIC),
-                4 => {
-                    if param.get(1) == Some(&0) {
-                        pen.flags.remove(Flags::UNDERLINE);
-                    } else {
-                        pen.flags.insert(Flags::UNDERLINE);
-                    }
-                }
+                4 => pen.flags.set_underline(match param.get(1) {
+                    None | Some(1) => UnderlineStyle::Single,
+                    Some(0) => UnderlineStyle::None,
+                    Some(2) => UnderlineStyle::Double,
+                    Some(3) => UnderlineStyle::Curly,
+                    Some(4) => UnderlineStyle::Dotted,
+                    Some(5) => UnderlineStyle::Dashed,
+                    Some(_) => continue,
+                }),
                 5 | 6 => pen.flags.insert(Flags::BLINK),
                 7 => pen.flags.insert(Flags::REVERSE),
                 8 => pen.flags.insert(Flags::HIDDEN),
                 9 => pen.flags.insert(Flags::STRIKE),
-                21 => pen.flags.insert(Flags::UNDERLINE),
+                21 => pen.flags.set_underline(UnderlineStyle::Double),
                 22 => {
                     pen.flags.remove(Flags::BOLD);
                     pen.flags.remove(Flags::DIM);
                 }
                 23 => pen.flags.remove(Flags::ITALIC),
-                24 => pen.flags.remove(Flags::UNDERLINE),
+                24 => pen.flags.set_underline(UnderlineStyle::None),
                 25 => pen.flags.remove(Flags::BLINK),
                 27 => pen.flags.remove(Flags::REVERSE),
                 28 => pen.flags.remove(Flags::HIDDEN),
@@ -563,11 +1056,47 @@ impl State {
                     }
                 }
                 49 => pen.bg = Color::Default,
+                58 => {
+                    if let Some(c) = extended_color(param, &mut iter) {
+                        let ul = intern_underline_color(
+                            &mut self.underline_colors,
+                            &mut self.underline_color_ids,
+                            c,
+                        );
+                        pen.ul = ul;
+                    }
+                }
+                59 => pen.ul = 0,
                 n @ 90..=97 => pen.fg = Color::Indexed((n - 90 + 8) as u8),
                 n @ 100..=107 => pen.bg = Color::Indexed((n - 100 + 8) as u8),
                 _ => {}
             }
         }
+    }
+
+    /// OSC 4 / 10 / 11 / 12: set colors, or reply to `?` queries.
+    fn osc_color(&mut self, index: usize, spec: &[u8], osc_prefix: &str, terminator: &str) {
+        if spec == b"?" {
+            let rgb = self.color_overrides[index].unwrap_or(self.default_colors[index]);
+            let reply = format!("\x1b]{osc_prefix};{}{terminator}", osc::format_color(rgb));
+            self.responses.extend_from_slice(reply.as_bytes());
+        } else if let Some(rgb) = osc::parse_color(spec) {
+            self.color_overrides[index] = Some(rgb);
+            self.dirty = true;
+        }
+    }
+
+    fn osc_clipboard(&mut self, targets: &[u8], data: &[u8]) {
+        // Reading the clipboard is not offered: it would let any program
+        // that can print to the terminal read the user's clipboard.
+        if data == b"?" {
+            return;
+        }
+        let Some(text) = osc::base64_decode(data).and_then(|b| String::from_utf8(b).ok()) else {
+            return;
+        };
+        let primary = !targets.is_empty() && targets.iter().all(|&t| t == b'p' || t == b's');
+        self.clipboard.push(ClipboardRequest { primary, text });
     }
 }
 
@@ -600,6 +1129,38 @@ fn extended_color<'a>(param: &[u16], iter: &mut impl Iterator<Item = &'a [u16]>)
     }
 }
 
+/// Emoji skin tone modifiers (U+1F3FB..=U+1F3FF).
+#[inline]
+fn is_emoji_modifier(c: char) -> bool {
+    (c as u32).wrapping_sub(0x1f3fb) < 5
+}
+
+/// `Cell::ul` for `c`: 1..=256 are palette indices, above that RGB colors
+/// interned in `table` (shared by all cells; at most ~65k distinct ones, after
+/// which new ones fall back to the text color).
+fn intern_underline_color(
+    table: &mut Vec<[u8; 3]>,
+    ids: &mut HashMap<[u8; 3], u16>,
+    c: Color,
+) -> u16 {
+    match c {
+        Color::Default => 0,
+        Color::Indexed(i) => i as u16 + 1,
+        Color::Rgb(r, g, b) => {
+            let rgb = [r, g, b];
+            if let Some(&id) = ids.get(&rgb) {
+                return id;
+            }
+            let Ok(id) = u16::try_from(table.len() + 257) else {
+                return 0;
+            };
+            table.push(rgb);
+            ids.insert(rgb, id);
+            id
+        }
+    }
+}
+
 /// First value of parameter `i`, or `default` when missing or zero.
 #[inline]
 fn arg(params: &[u16], i: usize, default: u16) -> u16 {
@@ -622,6 +1183,10 @@ impl Handler for State {
 
     fn execute(&mut self, byte: u8) {
         match byte {
+            0x07 => {
+                self.bell = true;
+                return;
+            }
             0x08 => {
                 // BS
                 if self.cursor.x > 0 {
@@ -643,6 +1208,8 @@ impl Handler for State {
                 self.cursor.x = 0;
                 self.cursor.wrap_pending = false;
             }
+            0x0e => self.cursor.shift_out = true,
+            0x0f => self.cursor.shift_out = false,
             _ => return,
         }
         self.dirty = true;
@@ -652,7 +1219,21 @@ impl Handler for State {
         if ignore {
             return;
         }
-        let private = intermediates.first() == Some(&b'?');
+        // SGR is by far the most common sequence and reads its parameters
+        // itself (with subparameters): skip the generic preparation.
+        if action == 'm' && intermediates.is_empty() {
+            self.sgr(params);
+            return;
+        }
+        // A private marker (`?`, `>`, `<`, `=`) comes first; then at most
+        // one intermediate byte (` `, `$`, `!`, ...).
+        let (marker, inter) = match intermediates {
+            [m @ (b'?' | b'>' | b'<' | b'='), rest @ ..] => {
+                (*m, rest.first().copied().unwrap_or(0))
+            }
+            [i, ..] => (0, *i),
+            [] => (0, 0),
+        };
         // First value of each parameter; subparameters are only used by SGR.
         let mut buf = [0u16; 16];
         let mut len = 0;
@@ -663,9 +1244,9 @@ impl Handler for State {
         let args = &buf[..len];
         let n = arg(args, 0, 1) as usize;
 
-        match (action, private) {
-            ('@', false) => self.insert_blank(n),
-            ('A', false) => {
+        match (action, marker, inter) {
+            ('@', 0, 0) => self.insert_blank(n),
+            ('A', 0, 0) => {
                 let top = if self.cursor.y >= self.scroll_top {
                     self.scroll_top
                 } else {
@@ -673,7 +1254,7 @@ impl Handler for State {
                 };
                 self.goto(self.cursor.x, self.cursor.y.saturating_sub(n).max(top));
             }
-            ('B' | 'e', false) => {
+            ('B' | 'e', 0, 0) => {
                 let bottom = if self.cursor.y <= self.scroll_bottom {
                     self.scroll_bottom
                 } else {
@@ -681,33 +1262,33 @@ impl Handler for State {
                 };
                 self.goto(self.cursor.x, (self.cursor.y + n).min(bottom));
             }
-            ('C' | 'a', false) => self.goto(self.cursor.x + n, self.cursor.y),
-            ('D', false) => self.goto(self.cursor.x.saturating_sub(n), self.cursor.y),
-            ('E', false) => self.goto(0, self.cursor.y + n),
-            ('F', false) => self.goto(0, self.cursor.y.saturating_sub(n)),
-            ('G' | '`', false) => self.goto(n - 1, self.cursor.y),
-            ('H' | 'f', false) => {
+            ('C' | 'a', 0, 0) => self.goto(self.cursor.x + n, self.cursor.y),
+            ('D', 0, 0) => self.goto(self.cursor.x.saturating_sub(n), self.cursor.y),
+            ('E', 0, 0) => self.goto(0, self.cursor.y + n),
+            ('F', 0, 0) => self.goto(0, self.cursor.y.saturating_sub(n)),
+            ('G' | '`', 0, 0) => self.goto(n - 1, self.cursor.y),
+            ('H' | 'f', 0, 0) => {
                 let y = arg(args, 0, 1) as usize - 1;
                 let x = arg(args, 1, 1) as usize - 1;
-                self.goto(x, y);
+                self.goto_origin(x, y);
             }
-            ('I', false) => {
+            ('I', 0, 0) => {
                 for _ in 0..n {
                     self.execute(0x09);
                 }
             }
-            ('J', _) => self.erase_display(args.first().copied().unwrap_or(0)),
-            ('K', _) => self.erase_line(args.first().copied().unwrap_or(0)),
-            ('L', false) => self.insert_lines(n),
-            ('M', false) => self.delete_lines(n),
-            ('P', false) => self.delete_chars(n),
-            ('S', false) => self.scroll_up(n),
-            ('T', false) => self.scroll_down(n),
-            ('X', false) => {
+            ('J', 0 | b'?', 0) => self.erase_display(args.first().copied().unwrap_or(0)),
+            ('K', 0 | b'?', 0) => self.erase_line(args.first().copied().unwrap_or(0)),
+            ('L', 0, 0) => self.insert_lines(n),
+            ('M', 0, 0) => self.delete_lines(n),
+            ('P', 0, 0) => self.delete_chars(n),
+            ('S', 0, 0) => self.scroll_up(n),
+            ('T', 0, 0) => self.scroll_down(n),
+            ('X', 0, 0) => {
                 let x = self.cursor.x;
                 self.erase_cells(self.cursor.y, x, x + n);
             }
-            ('Z', false) => {
+            ('Z', 0, 0) => {
                 let mut x = self.cursor.x;
                 for _ in 0..n {
                     x = x.saturating_sub(1);
@@ -717,7 +1298,7 @@ impl Handler for State {
                 }
                 self.goto(x, self.cursor.y);
             }
-            ('b', false) => {
+            ('b', 0, 0) => {
                 // REP: repeat the previous character (approximation: the cell left of the cursor).
                 if self.cursor.x > 0 {
                     let c = self.grid.rows[self.cursor.y].cells[self.cursor.x - 1].ch;
@@ -726,42 +1307,88 @@ impl Handler for State {
                     }
                 }
             }
-            ('c', false) if intermediates.is_empty() => {
+            ('c', 0, 0) => {
                 // DA1: VT220 with ANSI color.
                 self.responses.extend_from_slice(b"\x1b[?62;22c");
             }
-            ('d', false) => self.goto(self.cursor.x, n - 1),
-            ('g', false) => match args.first().copied().unwrap_or(0) {
+            ('c', b'>', 0) => {
+                // DA2: "VT220", firmware version, no ROM cartridge.
+                self.responses.extend_from_slice(b"\x1b[>1;10;0c");
+            }
+            ('q', b'>', 0) => {
+                // XTVERSION
+                let reply = format!("\x1bP>|odango {}\x1b\\", env!("CARGO_PKG_VERSION"));
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
+            ('q', 0, b' ') => {
+                // DECSCUSR
+                let style = args.first().copied().unwrap_or(0);
+                self.modes.cursor_shape = match style {
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Bar,
+                    _ => CursorShape::Block,
+                };
+                self.modes.cursor_blink = matches!(style, 0 | 1 | 3 | 5);
+            }
+            ('d', 0, 0) => {
+                let x = self.cursor.x;
+                self.goto_origin(x, n - 1);
+            }
+            ('g', 0, 0) => match args.first().copied().unwrap_or(0) {
                 0 => self.tabs[self.cursor.x] = false,
                 3 => self.tabs.fill(false),
                 _ => {}
             },
-            ('h', true) => args.iter().for_each(|&m| self.set_private_mode(m, true)),
-            ('l', true) => args.iter().for_each(|&m| self.set_private_mode(m, false)),
-            ('m', false) => self.sgr(params),
-            ('n', false) => match args.first() {
+            ('h', 0, 0) => args.iter().for_each(|&m| self.set_mode(m, true)),
+            ('l', 0, 0) => args.iter().for_each(|&m| self.set_mode(m, false)),
+            ('h', b'?', 0) => args.iter().for_each(|&m| self.set_private_mode(m, true)),
+            ('l', b'?', 0) => args.iter().for_each(|&m| self.set_private_mode(m, false)),
+            ('m', 0, 0) => self.sgr(params),
+            ('n', 0, 0) => match args.first() {
                 Some(5) => self.responses.extend_from_slice(b"\x1b[0n"),
                 Some(6) => {
-                    let reply = format!("\x1b[{};{}R", self.cursor.y + 1, self.cursor.x + 1);
+                    let top = self.addressable().0;
+                    let reply = format!(
+                        "\x1b[{};{}R",
+                        self.cursor.y - top.min(self.cursor.y) + 1,
+                        self.cursor.x + 1
+                    );
                     self.responses.extend_from_slice(reply.as_bytes());
                 }
                 _ => {}
             },
-            ('r', false) => {
+            ('p', b'?', b'$') => {
+                // DECRQM (private modes)
+                let mode = args.first().copied().unwrap_or(0);
+                let reply = format!("\x1b[?{mode};{}$y", self.private_mode_state(mode));
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
+            ('p', 0, b'$') => {
+                let mode = args.first().copied().unwrap_or(0);
+                let state = match mode {
+                    4 => 2 - self.modes.insert as u8,
+                    _ => 0,
+                };
+                let reply = format!("\x1b[{mode};{state}$y");
+                self.responses.extend_from_slice(reply.as_bytes());
+            }
+            ('p', 0, b'!') => self.soft_reset(),
+            ('r', 0, 0) => {
                 let top = arg(args, 0, 1) as usize - 1;
                 let bottom = (arg(args, 1, self.rows as u16) as usize).min(self.rows) - 1;
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
-                    self.goto(0, 0);
+                    self.goto_origin(0, 0);
                 }
             }
-            ('s', false) => self.saved_cursor = Some(self.cursor),
-            ('u', false) => {
+            ('s', 0, 0) => self.saved_cursor = Some(self.cursor),
+            ('u', 0, 0) => {
                 if let Some(c) = self.saved_cursor {
                     self.cursor = c;
                 }
             }
+            ('u', b'?' | b'>' | b'<' | b'=', 0) => self.kitty_keyboard(marker, args),
             _ => return,
         }
         self.dirty = true;
@@ -785,6 +1412,11 @@ impl Handler for State {
                     self.cursor = c;
                 }
             }
+            ([], b'=') => self.modes.app_keypad = true,
+            ([], b'>') => self.modes.app_keypad = false,
+            ([g @ (b'(' | b')')], set) => {
+                self.cursor.charsets[(*g == b')') as usize] = set == b'0';
+            }
             ([], b'c') => {
                 // RIS: full reset, keeping size and scrollback.
                 let (cols, rows) = (self.cols, self.rows);
@@ -801,17 +1433,69 @@ impl Handler for State {
                 self.scroll_top = 0;
                 self.scroll_bottom = rows - 1;
                 self.tabs = default_tabs(cols);
+                self.kitty_stacks = [Vec::new(), Vec::new()];
+                *self.color_overrides = [None; COLOR_COUNT];
+                self.selection = None;
             }
             _ => return,
         }
         self.dirty = true;
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let [b"0" | b"2", title @ ..] = params {
-            let title = title.join(&b';');
-            self.title = Some(String::from_utf8_lossy(&title).into_owned());
-            self.title_changed = true;
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        let terminator = if bell_terminated { "\x07" } else { "\x1b\\" };
+        match params {
+            [b"0" | b"2", title @ ..] => {
+                let title = title.join(&b';');
+                self.title = Some(String::from_utf8_lossy(&title).into_owned());
+                self.title_changed = true;
+            }
+            [b"4", pairs @ ..] => {
+                for pair in pairs.chunks_exact(2) {
+                    let Some(index) = std::str::from_utf8(pair[0])
+                        .ok()
+                        .and_then(|s| s.parse::<u8>().ok())
+                    else {
+                        continue;
+                    };
+                    let prefix = format!("4;{index}");
+                    self.osc_color(index as usize, pair[1], &prefix, terminator);
+                }
+            }
+            [code @ (b"10" | b"11" | b"12"), specs @ ..] => {
+                // Each further spec addresses the next dynamic color.
+                let first = (code[1] - b'0') as usize;
+                for (i, spec) in specs.iter().enumerate().take(3 - first) {
+                    let index = COLOR_FG + first + i;
+                    let prefix = (10 + first + i).to_string();
+                    self.osc_color(index, spec, &prefix, terminator);
+                }
+            }
+            [b"104"] => {
+                self.color_overrides[..256].fill(None);
+                self.dirty = true;
+            }
+            [b"104", indices @ ..] => {
+                for i in indices {
+                    if let Some(i) = std::str::from_utf8(i)
+                        .ok()
+                        .and_then(|s| s.parse::<u8>().ok())
+                    {
+                        self.color_overrides[i as usize] = None;
+                    }
+                }
+                self.dirty = true;
+            }
+            [code @ (b"110" | b"111" | b"112"), ..] => {
+                self.color_overrides[COLOR_FG + (code[2] - b'0') as usize] = None;
+                self.dirty = true;
+            }
+            [b"52", targets, data] => self.osc_clipboard(targets, data),
+            [b"7", url @ ..] => {
+                let url = url.join(&b';');
+                self.cwd = Some(String::from_utf8_lossy(&url).into_owned());
+            }
+            _ => {}
         }
     }
 }
@@ -1152,5 +1836,198 @@ mod tests {
         let mut t = Term::new(10, 5);
         t.advance(b"\x1b[3;4H\x1b[6n");
         assert_eq!(t.take_responses(), b"\x1b[3;4R");
+    }
+
+    #[test]
+    fn combining_marks_join_the_previous_cell() {
+        let mut t = Term::new(10, 1);
+        t.advance("e\u{301}x".as_bytes());
+        let row = t.visible_row(0);
+        assert!(row.cells[0].flags.contains(Flags::CLUSTER));
+        assert_eq!(t.cluster(&row.cells[0]), Some("e\u{301}"));
+        assert_eq!(row.cells[1].ch, 'x');
+        // The same cluster is interned once.
+        t.advance("\r\x1b[Ke\u{301}".as_bytes());
+        assert_eq!(t.state.clusters.len(), 1);
+    }
+
+    #[test]
+    fn mode_reports_and_mouse_modes() {
+        let mut t = Term::new(10, 2);
+        t.advance(b"\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2026h");
+        let m = t.modes();
+        assert_eq!(m.mouse, MouseMode::Drag);
+        assert_eq!(m.mouse_encoding, MouseEncoding::Sgr);
+        assert!(m.focus_events && m.synchronized);
+        t.advance(b"\x1b[?2026$p\x1b[?2026l\x1b[?2026$p\x1b[?9999$p");
+        assert_eq!(
+            t.take_responses(),
+            b"\x1b[?2026;1$y\x1b[?2026;2$y\x1b[?9999;0$y"
+        );
+        t.advance(b"\x1b[?1002l");
+        assert_eq!(t.modes().mouse, MouseMode::Off);
+    }
+
+    #[test]
+    fn kitty_keyboard_stack() {
+        let mut t = Term::new(10, 2);
+        t.advance(b"\x1b[>1u\x1b[>11u\x1b[?u");
+        assert_eq!(t.take_responses(), b"\x1b[?11u");
+        // The alternate screen has its own stack.
+        t.advance(b"\x1b[?1049h");
+        assert_eq!(t.modes().kitty_keyboard, 0);
+        t.advance(b"\x1b[?1049l\x1b[<u");
+        assert_eq!(t.modes().kitty_keyboard, 1);
+        t.advance(b"\x1b[=2;2u");
+        assert_eq!(t.modes().kitty_keyboard, 3);
+        t.advance(b"\x1b[<5u");
+        assert_eq!(t.modes().kitty_keyboard, 0);
+    }
+
+    #[test]
+    fn dynamic_colors() {
+        let mut t = Term::new(10, 2);
+        let mut defaults = [[0u8; 3]; COLOR_COUNT];
+        defaults[COLOR_BG] = [0x1d, 0x1a, 0x21];
+        t.set_default_colors(defaults);
+        t.advance(b"\x1b]11;?\x07");
+        assert_eq!(t.take_responses(), b"\x1b]11;rgb:1d1d/1a1a/2121\x07");
+        t.advance(b"\x1b]4;1;#ff0000\x1b\\\x1b]4;1;?\x1b\\");
+        assert_eq!(t.color_override(1), Some([255, 0, 0]));
+        assert_eq!(t.take_responses(), b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\");
+        t.advance(b"\x1b]104\x07");
+        assert_eq!(t.color_override(1), None);
+    }
+
+    #[test]
+    fn osc52_sets_clipboard_but_never_reads_it() {
+        let mut t = Term::new(10, 2);
+        t.advance(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;p;d29ybGQ=\x07\x1b]52;c;?\x07");
+        let reqs = t.take_clipboard_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!((reqs[0].primary, reqs[0].text.as_str()), (false, "hello"));
+        assert_eq!((reqs[1].primary, reqs[1].text.as_str()), (true, "world"));
+        assert!(t.take_responses().is_empty());
+    }
+
+    #[test]
+    fn dec_line_drawing_and_insert_mode() {
+        let mut t = Term::new(10, 2);
+        t.advance(b"\x1b(0lqk\x1b(Bx");
+        assert_eq!(text(&t, 0), "┌─┐x");
+        t.advance(b"\r\n abc\r\x1b[4hX\x1b[4l");
+        assert_eq!(text(&t, 1), "X abc");
+    }
+
+    #[test]
+    fn origin_mode_addresses_the_scroll_region() {
+        let mut t = Term::new(10, 6);
+        t.advance(b"\x1b[3;5r\x1b[?6h\x1b[1;1HA\x1b[9;1HB\x1b[6n");
+        assert_eq!(text(&t, 2), "A");
+        assert_eq!(text(&t, 4), "B");
+        assert_eq!(t.take_responses(), b"\x1b[3;2R");
+    }
+
+    #[test]
+    fn private_sgr_like_sequences_are_not_sgr() {
+        let mut t = Term::new(10, 1);
+        t.advance(b"\x1b[>4;1mA");
+        assert_eq!(t.visible_row(0).cells[0].flags, Flags::empty());
+        assert_eq!(t.visible_row(0).cells[0].fg, Color::Default);
+    }
+
+    #[test]
+    fn cursor_shape() {
+        let mut t = Term::new(10, 1);
+        t.advance(b"\x1b[6 q");
+        assert_eq!(t.modes().cursor_shape, CursorShape::Bar);
+        assert!(!t.modes().cursor_blink);
+        t.advance(b"\x1b[3 q");
+        assert_eq!(t.modes().cursor_shape, CursorShape::Underline);
+        assert!(t.modes().cursor_blink);
+    }
+
+    #[test]
+    fn selection_simple_word_line() {
+        use crate::{Point, SelectionKind};
+        let mut t = Term::new(10, 4);
+        t.advance(b"foo bar.baz\r\nqux  \r\nend");
+        // "foo bar.ba" + wrapped "z", then "qux", "end".
+        let p = |line, col| Point { line, col };
+        t.start_selection(SelectionKind::Simple, p(0, 4));
+        t.update_selection(p(3, 1));
+        assert_eq!(t.selection_text().as_deref(), Some("bar.baz\nqux\nen"));
+        t.start_selection(SelectionKind::Word, p(0, 5));
+        assert_eq!(t.selection_text().as_deref(), Some("bar.baz"));
+        t.start_selection(SelectionKind::Line, p(1, 0));
+        assert_eq!(t.selection_text().as_deref(), Some("foo bar.baz"));
+        t.start_selection(SelectionKind::Block, p(0, 0));
+        t.update_selection(p(3, 1));
+        assert_eq!(t.selection_text().as_deref(), Some("fo\nz\nqu\nen"));
+    }
+
+    #[test]
+    fn selection_follows_scrolling_output() {
+        use crate::{Point, SelectionKind};
+        let mut t = Term::new(10, 2);
+        t.advance(b"one\r\ntwo");
+        t.start_selection(SelectionKind::Word, Point { line: 1, col: 0 });
+        t.advance(b"\r\nthree");
+        assert_eq!(t.selection_text().as_deref(), Some("two"));
+        let spans = t.selection_spans();
+        assert_eq!(spans.row(0), Some(0..3));
+        assert_eq!(spans.row(1), None);
+    }
+
+    #[test]
+    fn shrinking_keeps_text_above_the_cursor() {
+        let mut t = Term::new(10, 10);
+        t.advance(b"one\r\ntwo\r\n");
+        t.resize(10, 4);
+        assert_eq!(t.visible_row(0).cells[0].ch, 'o');
+        assert_eq!(t.cursor().y, 2);
+        // Once the cursor is near the bottom, the top goes to scrollback.
+        t.advance(b"a\r\nb\r\nc");
+        t.resize(10, 2);
+        assert_eq!(t.visible_row(1).cells[0].ch, 'c');
+        assert_eq!(t.cursor().y, 1);
+    }
+
+    #[test]
+    fn underline_styles_and_colors() {
+        let mut t = Term::new(10, 1);
+        t.advance(b"\x1b[4:3;58:2::1:2:3mA\x1b[21;58;5;9mB\x1b[4:0mC\x1b[4;59mD\x1b[0mE");
+        let row = t.visible_row(0).clone();
+        let style = |x: usize| row.cells[x].flags.underline_style();
+        assert_eq!(style(0), UnderlineStyle::Curly);
+        assert_eq!(t.underline_color(&row.cells[0]), Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(style(1), UnderlineStyle::Double);
+        assert_eq!(t.underline_color(&row.cells[1]), Some(Color::Indexed(9)));
+        assert_eq!(style(2), UnderlineStyle::None);
+        assert!(!row.cells[2].flags.contains(Flags::UNDERLINE));
+        assert_eq!(style(3), UnderlineStyle::Single);
+        assert_eq!(t.underline_color(&row.cells[3]), None);
+        assert_eq!(style(4), UnderlineStyle::None);
+    }
+
+    #[test]
+    fn emoji_modifiers_and_zwj_sequences_stay_in_one_cell() {
+        let mut term = Term::new(10, 2);
+        term.advance("👍🏽👩\u{200D}💻x".as_bytes());
+        let row = term.visible_row(0);
+        assert_eq!(term.cluster(&row.cells[0]), Some("👍🏽"));
+        assert_eq!(term.cluster(&row.cells[2]), Some("👩\u{200D}💻"));
+        assert_eq!(row.cells[4].ch, 'x');
+        assert_eq!(term.cursor().x, 5);
+    }
+
+    #[test]
+    fn wide_and_combined_text_round_trips_through_selection() {
+        use crate::{Point, SelectionKind};
+        let mut t = Term::new(10, 1);
+        t.advance("あe\u{301}".as_bytes());
+        t.start_selection(SelectionKind::Simple, Point { line: 0, col: 1 });
+        t.update_selection(Point { line: 0, col: 2 });
+        assert_eq!(t.selection_text().as_deref(), Some("あe\u{301}"));
     }
 }
