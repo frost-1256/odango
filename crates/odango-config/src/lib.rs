@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 
 pub mod appearance;
+mod dbus;
 pub mod keys;
+pub mod notify;
 pub mod themes;
 mod watch;
 pub use watch::watch;
@@ -91,6 +93,8 @@ impl Palette {
 pub struct Config {
     /// fontconfig pattern for the primary font.
     pub font_family: String,
+    /// OpenType features for shaping: `"calt"`, `"-liga"` (off), `"cv01=2"`.
+    pub font_features: Vec<String>,
     /// Font size in logical pixels (multiplied by the window scale factor).
     pub font_size: f32,
     /// Inner padding in logical pixels.
@@ -109,6 +113,11 @@ pub struct Config {
     /// Ask before closing a pane or the window while a program other than
     /// the shell is running in it.
     pub confirm_close: bool,
+    /// Load odango's shell integration (prompt marks) into zsh, bash and fish.
+    pub shell_integration: bool,
+    /// Notify when a command that ran at least this long finishes while its
+    /// pane is not in view (needs shell integration); 0 turns it off.
+    pub notify_command_seconds: f32,
     pub keys: keys::Keybindings,
 }
 
@@ -116,6 +125,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             font_family: "monospace".into(),
+            font_features: Vec::new(),
             font_size: 16.0,
             padding: 12.0,
             palette: Palette::default(),
@@ -124,6 +134,8 @@ impl Default for Config {
             scroll_lines: 3,
             cursor_blink: false,
             confirm_close: true,
+            shell_integration: true,
+            notify_command_seconds: 10.0,
             keys: keys::Keybindings::default(),
         }
     }
@@ -206,6 +218,17 @@ impl Config {
             match key.as_str() {
                 "theme" => {}
                 "font_family" => set(&mut c.font_family, string(value), key, &mut w),
+                "font_features" => {
+                    let list = value.as_array().and_then(|a| {
+                        a.iter()
+                            .map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    });
+                    match list {
+                        Some(list) => c.font_features = list,
+                        None => w.push("`font_features` must be a list of strings".into()),
+                    }
+                }
                 "font_size" => set(&mut c.font_size, number(value, 1.0..=500.0), key, &mut w),
                 "padding" => set(&mut c.padding, number(value, 0.0..=500.0), key, &mut w),
                 "shell" => set(&mut c.shell, string(value).map(Some), key, &mut w),
@@ -217,6 +240,13 @@ impl Config {
                 ),
                 "cursor_blink" => set(&mut c.cursor_blink, value.as_bool(), key, &mut w),
                 "confirm_close" => set(&mut c.confirm_close, value.as_bool(), key, &mut w),
+                "shell_integration" => set(&mut c.shell_integration, value.as_bool(), key, &mut w),
+                "notify_command_seconds" => set(
+                    &mut c.notify_command_seconds,
+                    number(value, 0.0..=86400.0),
+                    key,
+                    &mut w,
+                ),
                 "keys" => match value.as_table() {
                     Some(t) => c.keys.parse(t, &mut w),
                     None => w.push("`keys` must be a table".into()),

@@ -11,7 +11,15 @@ pub struct Row {
     /// Upper bound of written cells: everything in `cells[occ..]` is `Cell::default()`.
     /// Lets clearing and drawing skip the empty right side of a line.
     pub(crate) occ: usize,
+    /// Shell integration marks (OSC 133), see [`Row::is_prompt`].
+    pub(crate) marks: u8,
+    /// Exit status of the command run from this prompt (with `HAS_STATUS`).
+    pub(crate) status: u8,
 }
+
+pub(crate) const MARK_PROMPT: u8 = 1;
+pub(crate) const MARK_OUTPUT: u8 = 2;
+pub(crate) const MARK_HAS_STATUS: u8 = 4;
 
 impl Row {
     pub fn new(cols: usize, blank: Cell) -> Self {
@@ -20,6 +28,8 @@ impl Row {
             cells: vec![blank; cols],
             wrapped: false,
             occ,
+            marks: 0,
+            status: 0,
         }
     }
 
@@ -32,6 +42,23 @@ impl Row {
             self.occ = self.cells.len();
         }
         self.wrapped = false;
+        self.marks = 0;
+    }
+
+    /// A shell prompt starts on this row (OSC 133;A).
+    pub fn is_prompt(&self) -> bool {
+        self.marks & MARK_PROMPT != 0
+    }
+
+    /// A command's output starts on this row (OSC 133;C).
+    pub fn is_output_start(&self) -> bool {
+        self.marks & MARK_OUTPUT != 0
+    }
+
+    /// For a prompt row: the exit status of the command run from it, once
+    /// it finished (OSC 133;D).
+    pub fn exit_status(&self) -> Option<u8> {
+        (self.marks & MARK_HAS_STATUS != 0).then_some(self.status)
     }
 
     pub fn resize(&mut self, cols: usize) {

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 unicode-width = "0.2.3"
+regex = "1.13.1"
 odango-simd = { path = "../odango-simd" }
 
 vte = { version = "0.15.0", optional = true }

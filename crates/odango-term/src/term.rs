@@ -4,6 +4,7 @@ use crate::parser::{Handler, Params, Parser};
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Cell, CellTemplate, Color, Flags, UnderlineStyle};
+use crate::deco::{Deco, Decos, Hyperlink};
 use crate::grid::{Grid, Row};
 use crate::osc;
 use crate::selection::Selection;
@@ -36,6 +37,8 @@ pub struct Cursor {
     pub shift_out: bool,
     /// DECOM: cursor addressing relative to the scroll region.
     pub origin: bool,
+    /// Active OSC 8 hyperlink (0 = none); also encoded in `pen.ul`.
+    pub(crate) link: u32,
 }
 
 /// Which mouse events the application wants reported.
@@ -97,6 +100,9 @@ pub struct Modes {
     pub cursor_blink: bool,
     /// Kitty keyboard protocol flags in effect (top of the stack).
     pub kitty_keyboard: u8,
+    /// 2027: grapheme cluster widths (emoji presentation selectors and flags
+    /// take two cells).
+    pub grapheme_clusters: bool,
 }
 
 impl Default for Modes {
@@ -116,8 +122,16 @@ impl Default for Modes {
             cursor_shape: CursorShape::Block,
             cursor_blink: false,
             kitty_keyboard: 0,
+            grapheme_clusters: false,
         }
     }
+}
+
+/// A desktop notification requested by the application (OSC 9 / 777).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub title: String,
+    pub body: String,
 }
 
 /// A request from the application to set a clipboard (OSC 52).
@@ -140,7 +154,7 @@ pub(crate) struct State {
     pub(crate) grid: Grid,
     /// Primary screen saved while the alternate screen is active.
     saved_primary: Option<(Grid, Cursor)>,
-    cursor: Cursor,
+    pub(crate) cursor: Cursor,
     saved_cursor: Option<Cursor>,
     modes: Modes,
     scroll_top: usize,
@@ -161,9 +175,16 @@ pub(crate) struct State {
     /// Cell whose grapheme ends in a zero-width joiner, so the next emoji
     /// joins it. Kept here to spare every printed character a cell lookup.
     zwj_at: Option<(usize, usize)>,
-    /// RGB underline colors referenced by `Cell::ul`.
-    underline_colors: Vec<[u8; 3]>,
-    underline_color_ids: HashMap<[u8; 3], u16>,
+    /// Underline colors and hyperlinks referenced by `Cell::ul`.
+    pub(crate) decos: Decos,
+    /// Desktop notifications requested with OSC 9 / 777.
+    notifications: Vec<Notification>,
+    /// When the running command started (OSC 133;C), until its `D`.
+    pub(crate) command_started: Option<std::time::Instant>,
+    pub(crate) finished: Vec<crate::shell::CommandFinished>,
+    /// Lines that moved up out of the screen so far: content line `l` now is
+    /// `l + scrolled` in coordinates that don't move (see `Term::history_base`).
+    pub(crate) scrolled: u64,
     /// Colors set by the application (OSC 4/10/11/12), by table index.
     color_overrides: Box<[Option<[u8; 3]>; COLOR_COUNT]>,
     /// The frontend's colors, reported for queries that have no override.
@@ -200,8 +221,11 @@ impl Term {
                 cluster_ids: HashMap::new(),
                 kitty_stacks: [Vec::new(), Vec::new()],
                 zwj_at: None,
-                underline_colors: Vec::new(),
-                underline_color_ids: HashMap::new(),
+                decos: Decos::default(),
+                notifications: Vec::new(),
+                command_started: None,
+                finished: Vec::new(),
+                scrolled: 0,
                 color_overrides: Box::new([None; COLOR_COUNT]),
                 default_colors: Box::new(xterm_colors()),
                 clipboard: Vec::new(),
@@ -283,6 +307,7 @@ impl Term {
         }
         let shifted = s.grid.resize(cols, rows, s.cursor.y);
         s.cursor.y = s.cursor.y.saturating_sub(shifted);
+        s.scrolled += shifted as u64;
         if let Some((grid, cursor)) = &mut s.saved_primary {
             let shifted = grid.resize(cols, rows, cursor.y);
             cursor.y = cursor.y.saturating_sub(shifted);
@@ -350,11 +375,31 @@ impl Term {
         match cell.ul {
             0 => None,
             n @ 1..=256 => Some(Color::Indexed((n - 1) as u8)),
-            n => {
-                let [r, g, b] = *self.state.underline_colors.get(n as usize - 257)?;
-                Some(Color::Rgb(r, g, b))
-            }
+            n => match self.state.decos.get(n).ul {
+                Color::Default => None,
+                c => Some(c),
+            },
         }
+    }
+
+    /// The hyperlink number of `cell` (0 = none). Cells of one link share it.
+    #[inline]
+    pub fn link_id(&self, cell: &Cell) -> u32 {
+        if cell.ul <= 256 {
+            0
+        } else {
+            self.state.decos.get(cell.ul).link
+        }
+    }
+
+    /// The hyperlink (OSC 8) of `cell`.
+    pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
+        self.state.decos.link(self.link_id(cell))
+    }
+
+    /// Desktop notifications requested since the last call (OSC 9 / 777).
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.state.notifications)
     }
 
     /// The full text of a cell: its grapheme cluster if it has combining
@@ -482,6 +527,7 @@ impl State {
                 self.display_offset = (self.display_offset + n).min(self.grid.scrollback.len());
             }
             self.selection_scrolled(n);
+            self.scrolled += n.min(self.scroll_bottom + 1) as u64;
         } else {
             self.selection = None;
         }
@@ -581,6 +627,43 @@ impl State {
         true
     }
 
+    /// Make the narrow grapheme before the cursor two cells wide (mode 2027:
+    /// `❤️`, flags), when there is room on the line.
+    fn widen_previous(&mut self) {
+        let Some((x, y)) = self.previous_cell() else {
+            return;
+        };
+        let cols = self.cols;
+        if x + 1 >= cols || self.cursor.wrap_pending {
+            return;
+        }
+        let row = &mut self.grid.rows[y];
+        let cell = row.cells[x];
+        if cell.flags.contains(Flags::WIDE) {
+            return;
+        }
+        row.touch(x + 2);
+        row.cells[x].flags.insert(Flags::WIDE);
+        if row.cells[x + 1].flags.contains(Flags::WIDE) && x + 2 < cols {
+            row.cells[x + 2] = Cell::blank(&cell);
+        }
+        let mut spacer_flags = cell.flags.intersection(Flags::STYLE_MASK);
+        spacer_flags.insert(Flags::WIDE_SPACER);
+        row.cells[x + 1] = Cell {
+            ch: ' ',
+            fg: cell.fg,
+            bg: cell.bg,
+            flags: spacer_flags,
+            ul: cell.ul,
+        };
+        if x + 2 >= cols {
+            self.cursor.x = cols - 1;
+            self.cursor.wrap_pending = true;
+        } else {
+            self.cursor.x = x + 2;
+        }
+    }
+
     /// Insert mode: shift the rest of the line right to make room.
     #[cold]
     fn insert_for(&mut self, width: usize) {
@@ -601,6 +684,21 @@ impl State {
     /// previous grapheme (see [`State::joins_previous`]); `true` if joined.
     #[cold]
     fn join_wide(&mut self, c: char) -> bool {
+        if is_regional_indicator(c) {
+            // Two regional indicators make one flag (mode 2027).
+            let lone_ri = self.modes.grapheme_clusters
+                && self.previous_cell().is_some_and(|(x, y)| {
+                    let cell = self.grid.rows[y].cells[x];
+                    !cell.flags.contains(Flags::CLUSTER) && is_regional_indicator(cell.ch)
+                });
+            if lone_ri && self.combine(c) {
+                self.widen_previous();
+                return true;
+            }
+            if self.zwj_at.is_none() {
+                return false;
+            }
+        }
         if self.joins_previous(c) && self.combine(c) {
             return true;
         }
@@ -619,11 +717,15 @@ impl State {
             // Control characters print nothing.
             None => return,
             Some(0) => {
-                self.combine(c);
+                if self.combine(c) && c == '\u{FE0F}' && self.modes.grapheme_clusters {
+                    self.widen_previous();
+                }
                 return;
             }
             Some(w) => {
-                if (self.zwj_at.is_some() || is_emoji_modifier(c)) && self.join_wide(c) {
+                if (self.zwj_at.is_some() || is_emoji_modifier(c) || is_regional_indicator(c))
+                    && self.join_wide(c)
+                {
                     return;
                 }
                 w
@@ -923,6 +1025,7 @@ impl State {
             1049 => self.set_alt_screen(on, true),
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.synchronized = on,
+            2027 => self.modes.grapheme_clusters = on,
             _ => {}
         }
     }
@@ -947,6 +1050,7 @@ impl State {
             1015 => m.mouse_encoding == MouseEncoding::Urxvt,
             2004 => m.bracketed_paste,
             2026 => m.synchronized,
+            2027 => m.grapheme_clusters,
             _ => return 0,
         };
         if state { 1 } else { 2 }
@@ -961,6 +1065,7 @@ impl State {
             ..Modes::default()
         };
         self.cursor.pen = Cell::default();
+        self.cursor.link = 0;
         self.cursor.charsets = [false; 2];
         self.cursor.shift_out = false;
         self.cursor.origin = false;
@@ -1011,15 +1116,24 @@ impl State {
     }
 
     fn sgr(&mut self, params: &Params) {
-        let pen = &mut self.cursor.pen;
         if params.is_empty() {
-            *pen = Cell::default();
+            self.cursor.pen = Cell::default();
+            if self.cursor.link != 0 {
+                self.set_pen_deco(Color::Default);
+            }
             return;
         }
         let mut iter = params.iter();
         while let Some(param) = iter.next() {
+            let pen = &mut self.cursor.pen;
             match param[0] {
-                0 => *pen = Cell::default(),
+                0 => {
+                    *pen = Cell::default();
+                    // `pen.ul` is already right unless a link is open.
+                    if self.cursor.link != 0 {
+                        self.set_pen_deco(Color::Default);
+                    }
+                }
                 1 => pen.flags.insert(Flags::BOLD),
                 2 => pen.flags.insert(Flags::DIM),
                 3 => pen.flags.insert(Flags::ITALIC),
@@ -1063,20 +1177,87 @@ impl State {
                 49 => pen.bg = Color::Default,
                 58 => {
                     if let Some(c) = extended_color(param, &mut iter) {
-                        let ul = intern_underline_color(
-                            &mut self.underline_colors,
-                            &mut self.underline_color_ids,
-                            c,
-                        );
-                        pen.ul = ul;
+                        self.set_pen_deco(c);
                     }
                 }
-                59 => pen.ul = 0,
+                59 => self.set_pen_deco(Color::Default),
                 n @ 90..=97 => pen.fg = Color::Indexed((n - 90 + 8) as u8),
                 n @ 100..=107 => pen.bg = Color::Indexed((n - 100 + 8) as u8),
                 _ => {}
             }
         }
+    }
+
+    /// Set the pen's underline color (`Default` = text color), keeping its
+    /// hyperlink.
+    #[cold]
+    fn set_pen_deco(&mut self, ul: Color) {
+        let deco = Deco {
+            ul,
+            link: self.cursor.link,
+        };
+        self.cursor.pen.ul = match self.decos.encode(deco) {
+            Some(v) => v,
+            None => {
+                // Compaction renumbers links, the pen's included.
+                self.compact_decos();
+                let deco = Deco {
+                    ul,
+                    link: self.cursor.link,
+                };
+                self.decos.encode(deco).unwrap_or(0)
+            }
+        };
+    }
+
+    /// Drop decorations no cell or pen refers to any more.
+    fn compact_decos(&mut self) {
+        let mut decos = std::mem::take(&mut self.decos);
+        decos.compact(&mut |ul, link| {
+            let grids =
+                std::iter::once(&mut self.grid).chain(self.saved_primary.as_mut().map(|(g, _)| g));
+            for grid in grids {
+                for row in grid.rows.iter_mut().chain(grid.scrollback.iter_mut()) {
+                    for cell in &mut row.cells[..row.occ] {
+                        ul(&mut cell.ul);
+                    }
+                }
+            }
+            let cursors = std::iter::once(&mut self.cursor)
+                .chain(self.saved_cursor.as_mut())
+                .chain(self.saved_primary.as_mut().map(|(_, c)| c));
+            for c in cursors {
+                ul(&mut c.pen.ul);
+                link(&mut c.link);
+            }
+        });
+        self.decos = decos;
+    }
+
+    /// OSC 8: start (or with an empty URI, end) a hyperlink.
+    fn osc_hyperlink(&mut self, params: &[u8], uri: &[u8]) {
+        self.cursor.link = if uri.is_empty() {
+            0
+        } else {
+            let id = params
+                .split(|&b| b == b':')
+                .find_map(|kv| kv.strip_prefix(b"id="))
+                .filter(|id| !id.is_empty())
+                .map(|id| String::from_utf8_lossy(id).into_owned());
+            let link = Hyperlink {
+                uri: String::from_utf8_lossy(uri).into_owned(),
+                id,
+            };
+            match self.decos.intern_link(link.clone()) {
+                Some(n) => n,
+                None => {
+                    self.compact_decos();
+                    self.decos.intern_link(link).unwrap_or(0)
+                }
+            }
+        };
+        let ul = self.decos.get(self.cursor.pen.ul).ul;
+        self.set_pen_deco(ul);
     }
 
     /// OSC 4 / 10 / 11 / 12: set colors, or reply to `?` queries.
@@ -1088,6 +1269,16 @@ impl State {
         } else if let Some(rgb) = osc::parse_color(spec) {
             self.color_overrides[index] = Some(rgb);
             self.dirty = true;
+        }
+    }
+
+    fn notify(&mut self, title: String, body: &[u8]) {
+        // Bounded, in case nothing ever takes them.
+        if self.notifications.len() < 16 {
+            self.notifications.push(Notification {
+                title,
+                body: String::from_utf8_lossy(body).into_owned(),
+            });
         }
     }
 
@@ -1134,36 +1325,16 @@ fn extended_color<'a>(param: &[u16], iter: &mut impl Iterator<Item = &'a [u16]>)
     }
 }
 
+/// Regional indicator symbols (U+1F1E6..=U+1F1FF), two of which make a flag.
+#[inline]
+fn is_regional_indicator(c: char) -> bool {
+    (c as u32).wrapping_sub(0x1f1e6) < 26
+}
+
 /// Emoji skin tone modifiers (U+1F3FB..=U+1F3FF).
 #[inline]
 fn is_emoji_modifier(c: char) -> bool {
     (c as u32).wrapping_sub(0x1f3fb) < 5
-}
-
-/// `Cell::ul` for `c`: 1..=256 are palette indices, above that RGB colors
-/// interned in `table` (shared by all cells; at most ~65k distinct ones, after
-/// which new ones fall back to the text color).
-fn intern_underline_color(
-    table: &mut Vec<[u8; 3]>,
-    ids: &mut HashMap<[u8; 3], u16>,
-    c: Color,
-) -> u16 {
-    match c {
-        Color::Default => 0,
-        Color::Indexed(i) => i as u16 + 1,
-        Color::Rgb(r, g, b) => {
-            let rgb = [r, g, b];
-            if let Some(&id) = ids.get(&rgb) {
-                return id;
-            }
-            let Ok(id) = u16::try_from(table.len() + 257) else {
-                return 0;
-            };
-            table.push(rgb);
-            ids.insert(rgb, id);
-            id
-        }
-    }
 }
 
 /// First value of parameter `i`, or `default` when missing or zero.
@@ -1499,6 +1670,15 @@ impl Handler for State {
             [b"7", url @ ..] => {
                 let url = url.join(&b';');
                 self.cwd = Some(String::from_utf8_lossy(&url).into_owned());
+            }
+            [b"8", params, uri @ ..] => self.osc_hyperlink(params, &uri.join(&b';')),
+            [b"133", kind, args @ ..] => self.osc_133(kind, args),
+            // ConEmu's `9;<n>;…` (progress and friends) are not notifications.
+            [b"9", n, ..] if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => {}
+            [b"9", body @ ..] => self.notify(String::new(), &body.join(&b';')),
+            [b"777", b"notify", title, body @ ..] => {
+                let title = String::from_utf8_lossy(title).into_owned();
+                self.notify(title, &body.join(&b';'));
             }
             _ => {}
         }
@@ -1996,6 +2176,103 @@ mod tests {
         t.resize(10, 2);
         assert_eq!(t.visible_row(1).cells[0].ch, 'c');
         assert_eq!(t.cursor().y, 1);
+    }
+
+    fn uri_at(t: &Term, x: usize, y: usize) -> Option<String> {
+        t.hyperlink(&t.visible_row(y).cells[x])
+            .map(|l| l.uri.clone())
+    }
+
+    #[test]
+    fn hyperlinks() {
+        let mut t = Term::new(20, 2);
+        t.advance(b"a\x1b]8;;https://a.example/x;y\x1b\\bc\x1b[0;31md\x1b]8;;\x07e");
+        assert_eq!(uri_at(&t, 0, 0), None);
+        assert_eq!(uri_at(&t, 1, 0).as_deref(), Some("https://a.example/x;y"));
+        // SGR 0 does not end the link.
+        assert_eq!(uri_at(&t, 3, 0).as_deref(), Some("https://a.example/x;y"));
+        assert_eq!(t.visible_row(0).cells[3].fg, Color::Indexed(1));
+        assert_eq!(uri_at(&t, 4, 0), None);
+        let row = t.visible_row(0);
+        assert_eq!(t.link_id(&row.cells[1]), t.link_id(&row.cells[3]));
+
+        // A link keeps its underline color and the other way round.
+        t.advance(b"\r\n\x1b[58:2::1:2:3m\x1b]8;id=k;file:///tmp\x1b\\f\x1b[59mg\x1b]8;;\x1b\\h");
+        let row = t.visible_row(1);
+        assert_eq!(t.underline_color(&row.cells[0]), Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(uri_at(&t, 0, 1).as_deref(), Some("file:///tmp"));
+        assert_eq!(t.hyperlink(&row.cells[0]).unwrap().id.as_deref(), Some("k"));
+        assert_eq!(t.underline_color(&row.cells[1]), None);
+        assert_eq!(uri_at(&t, 1, 1).as_deref(), Some("file:///tmp"));
+        assert_eq!(t.underline_color(&row.cells[2]), None);
+        assert_eq!(uri_at(&t, 2, 1), None);
+    }
+
+    #[test]
+    fn hyperlink_table_is_compacted() {
+        let mut t = Term::new(10, 3);
+        t.state.decos = Decos::with_limits(8, 8);
+        t.advance(b"\x1b]8;;keep\x07\x1b[58;5;3mk\x1b[58:2::9:9:9mK\x1b]8;;\x07\x1b[59m");
+        // Many links, each overwritten right away (in the same cells).
+        for i in 0..50 {
+            t.advance(format!("\x1b[3;1H\x1b]8;;u{i}\x07x\x1b]8;;\x07").as_bytes());
+        }
+        for i in 0..50 {
+            t.advance(format!("\x1b[2;1H\x1b]8;;v{i}\x07z").as_bytes());
+        }
+        assert_eq!(uri_at(&t, 0, 1).as_deref(), Some("v49"));
+        assert_eq!(uri_at(&t, 0, 2).as_deref(), Some("u49"));
+        let row = t.visible_row(0);
+        assert_eq!(t.hyperlink(&row.cells[0]).unwrap().uri, "keep");
+        assert_eq!(t.hyperlink(&row.cells[1]).unwrap().uri, "keep");
+        assert_eq!(t.underline_color(&row.cells[0]), Some(Color::Indexed(3)));
+        assert_eq!(t.underline_color(&row.cells[1]), Some(Color::Rgb(9, 9, 9)));
+        // The pen's open link survived compaction too.
+        t.advance(b"y");
+        assert_eq!(uri_at(&t, 1, 1).as_deref(), Some("v49"));
+    }
+
+    #[test]
+    fn notifications() {
+        let mut t = Term::new(10, 1);
+        t.advance(b"\x1b]9;done; ok\x07\x1b]9;4;1;50\x07\x1b]777;notify;Build;finished\x1b\\");
+        assert_eq!(
+            t.take_notifications(),
+            vec![
+                Notification {
+                    title: String::new(),
+                    body: "done; ok".into()
+                },
+                Notification {
+                    title: "Build".into(),
+                    body: "finished".into()
+                },
+            ]
+        );
+        assert!(t.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn grapheme_cluster_mode() {
+        let flag = "\u{1F1EF}\u{1F1F5}"; // 🇯🇵
+        let heart = "\u{2764}\u{FE0F}"; // ❤️
+        let mut t = Term::new(10, 2);
+        // Without 2027: code point widths.
+        t.advance(format!("{heart}x\r\n").as_bytes());
+        assert_eq!(t.visible_row(0).cells[1].ch, 'x');
+        t.advance(b"\x1b[?2027$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2027;2$y");
+        t.advance(format!("\x1b[?2027h{heart}x{flag}y").as_bytes());
+        let row = t.visible_row(1);
+        assert!(row.cells[0].flags.contains(Flags::WIDE));
+        assert_eq!(t.cluster(&row.cells[0]), Some(heart));
+        assert_eq!(row.cells[2].ch, 'x');
+        assert!(row.cells[3].flags.contains(Flags::WIDE));
+        assert_eq!(t.cluster(&row.cells[3]), Some(flag));
+        assert_eq!(row.cells[5].ch, 'y');
+        assert_eq!(t.cursor().x, 6);
+        t.advance(b"\x1b[?2027$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2027;1$y");
     }
 
     #[test]

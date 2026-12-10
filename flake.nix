@@ -86,14 +86,14 @@
             ];
           };
 
-          mkOdango = { pname ? "odango", rustflags ? [ ] }:
-            rustPlatform.buildRustPackage {
+          mkOdango = { pname ? "odango", rustflags ? [ ], buildStd ? true, extra ? { } }:
+            rustPlatform.buildRustPackage ({
               inherit pname cargoDeps;
               version = "0.1.0";
               src = ./.;
 
               # std も含めて全体を LTO・最適化する
-              cargoBuildFlags = [ "-Z" "build-std=std,panic_abort" ];
+              cargoBuildFlags = pkgs.lib.optionals buildStd [ "-Z" "build-std=std,panic_abort" ];
               env.RUSTFLAGS = builtins.concatStringsSep " " rustflags;
               doCheck = false; # テストは devShell / CI の cargo nextest で回す
 
@@ -108,7 +108,21 @@
                 license = pkgs.lib.licenses.gpl3Only;
                 mainProgram = "odango";
               };
-            };
+            } // extra);
+
+          # PGO の 1 段目: 計測用バイナリ (profiler_builtins が要るので build-std なし)
+          instrumented = mkOdango {
+            pname = "odango-instrumented";
+            buildStd = false;
+            rustflags = [ "-C" "profile-generate=/build/pgo" ];
+          };
+          # 計測用バイナリに代表的な負荷 (odango --pgo-workload) を流してプロファイルを作る
+          profdata = pkgs.runCommand "odango.profdata" { } ''
+            LLVM_PROFILE_FILE=$TMPDIR/raw/odango-%p.profraw \
+              ${instrumented}/bin/odango --pgo-workload
+            ${toolchain}/lib/rustlib/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/bin/llvm-profdata \
+              merge -o $out $TMPDIR/raw
+          '';
         in
         {
           # 配布用: SIMD は実行時に CPU を判定して選ぶ
@@ -117,6 +131,27 @@
           native = mkOdango {
             pname = "odango-native";
             rustflags = [ "-C" "target-cpu=native" ];
+          };
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # PGO + BOLT: プロファイルで最適化してから、同じ負荷でコード配置を並べ替える
+          pgo = mkOdango {
+            pname = "odango-pgo";
+            rustflags = [ "-C" "profile-use=${profdata}" "-C" "link-arg=-Wl,--emit-relocs" ];
+            extra = {
+              # BOLT は関数のシンボルと再配置情報を使う (strip は BOLT の後に Nix がする)
+              CARGO_PROFILE_RELEASE_STRIP = "false";
+              nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper pkgs.llvmPackages.bolt ];
+              postInstall = ''
+                bin=$out/bin/odango
+                llvm-bolt $bin -instrument -o $TMPDIR/odango-inst \
+                  --instrumentation-file=$TMPDIR/bolt.fdata
+                $TMPDIR/odango-inst --pgo-workload
+                llvm-bolt $bin -o $TMPDIR/odango-bolt -data=$TMPDIR/bolt.fdata \
+                  -reorder-blocks=ext-tsp -reorder-functions=cdsort \
+                  -split-functions -split-all-cold -icf=all -use-old-text -align-text=4096
+                strip --strip-all -o $bin $TMPDIR/odango-bolt
+              '';
+            };
           };
         });
 

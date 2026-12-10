@@ -4,6 +4,9 @@ mod clipboard;
 mod clipboard_x11;
 mod gl;
 mod input;
+mod palette;
+mod quick;
+mod search;
 
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -20,7 +23,7 @@ use odango_config::{Config, Rgb};
 use odango_font::FontSet;
 use odango_mux::layout::{Direction, Rect, Split, Tab, TabId};
 use odango_mux::{Mux, MuxEvent, Pane, PaneId, PaneSize};
-use odango_render::{Label, PaneView, Renderer, Scene};
+use odango_render::{Highlight, Hover, Label, PaneView, Renderer, Scene};
 use odango_term::{COLOR_COUNT, MouseMode, SelectionKind, Term};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::application::ApplicationHandler;
@@ -147,10 +150,20 @@ struct Gfx {
     confirm: Option<Confirm>,
     /// The user confirmed closing the window.
     quit: bool,
+    /// Link under the pointer while Ctrl is held: its pane, cells and target.
+    hover: Option<(PaneId, Hover, String)>,
+    /// Scrollback search in progress (keys go to its query).
+    search: Option<search::Search>,
+    /// Open command palette (keys go to it).
+    command_palette: Option<palette::Palette>,
+    /// Quick select labels on screen (keys pick one).
+    quick: Option<quick::QuickSelect>,
 }
 
 #[derive(Default)]
 struct MouseState {
+    /// The left button went down on a link (its release is swallowed).
+    link_click: bool,
     /// Pointer position in window pixels.
     pos: (f64, f64),
     /// Pane under the pointer.
@@ -201,6 +214,7 @@ impl App {
             None => FontSet::load(&self.config.font_family)?,
         };
         fonts.set_size(self.config.font_size * scale as f32);
+        set_font_features(&mut fonts, &self.config);
         let padding = (self.config.padding * scale as f32).round();
         let size = window.inner_size();
         self.trace("font ready");
@@ -288,6 +302,10 @@ impl App {
             tab_bar: Rect::default(),
             confirm: None,
             quit: false,
+            hover: None,
+            search: None,
+            command_palette: None,
+            quick: None,
             tab_rects: Vec::new(),
             title: String::new(),
             ime_area: None,
@@ -298,6 +316,50 @@ impl App {
 }
 
 /// How many cells fit in the window.
+fn set_font_features(fonts: &mut FontSet, config: &Config) {
+    match odango_font::parse_features(&config.font_features) {
+        Ok(features) => fonts.set_features(features),
+        Err(e) => eprintln!("odango: config: font_features: {e}"),
+    }
+}
+
+fn enable_shell_integration(config: &Config) {
+    use odango_mux::integration;
+    if config.shell_integration {
+        if let Err(e) = integration::enable() {
+            eprintln!("odango: shell integration: {e}");
+        }
+    } else {
+        integration::disable();
+    }
+}
+
+/// Open `uri` with the desktop's handler (`xdg-open`), for the schemes a
+/// terminal link should open.
+fn open_url(uri: &str) {
+    const SCHEMES: &[&str] = &["http://", "https://", "ftp://", "file://", "mailto:"];
+    if !SCHEMES
+        .iter()
+        .any(|s| uri.len() >= s.len() && uri[..s.len()].eq_ignore_ascii_case(s))
+    {
+        eprintln!("odango: not opening link with unknown scheme: {uri}");
+        return;
+    }
+    let child = std::process::Command::new("xdg-open")
+        .arg(uri)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match child {
+        // Reap it without blocking the event loop.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("odango: xdg-open: {e}"),
+    }
+}
+
 fn grid_size(size: PhysicalSize<u32>, fonts: &FontSet, padding: f32) -> PaneSize {
     let m = fonts.metrics();
     let usable_w = (size.width as f32 - 2.0 * padding).max(0.0);
@@ -565,6 +627,12 @@ impl Gfx {
                 preedit,
                 confirm,
                 content,
+                hover,
+                padding,
+                search,
+                command_palette,
+                window,
+                quick,
                 ..
             } = self;
             let tab_bar = *tab_bar;
@@ -611,11 +679,55 @@ impl Gfx {
                     guards.push((id, pane.lock_term()));
                 }
             }
+            let search_highlights: Vec<Highlight> = search
+                .as_ref()
+                .and_then(|s| {
+                    let (_, term) = guards.iter().find(|(id, _)| *id == s.pane)?;
+                    Some(s.highlights(term))
+                })
+                .unwrap_or_default();
+            let quick_offset = quick
+                .as_ref()
+                .and_then(|q| guards.iter().find(|(id, _)| *id == q.pane))
+                .map_or(0, |(_, t)| t.display_offset() as isize);
+            let quick_highlights: Vec<Highlight> = quick
+                .iter()
+                .flat_map(|q| &q.items)
+                .filter(|i| i.label.starts_with(&quick.as_ref().unwrap().typed))
+                .map(|i| Highlight {
+                    start: i.start,
+                    end: i.end,
+                    current: false,
+                })
+                .collect();
             for (id, guard) in guards.iter_mut() {
                 let Some(area) = visible.iter().find(|(pid, _)| pid == id).map(|v| v.1) else {
                     continue;
                 };
                 let term: &mut Term = guard;
+                // Exit status of each command, as a bar in the left padding
+                // next to its prompt (shell integration).
+                let bar = (3.0 * scale).round();
+                if (area.x - content.x).abs() < 1.0 && *padding >= bar + 2.0 * scale {
+                    for y in 0..term.rows() {
+                        if let Some(status) = term.visible_row(y).exit_status() {
+                            let color = if status == 0 {
+                                palette.ansi[2]
+                            } else {
+                                palette.ansi[1]
+                            };
+                            scene.rects.push((
+                                [
+                                    area.x - bar - (2.0 * scale).round(),
+                                    area.y + y as f32 * ch,
+                                    bar,
+                                    ch,
+                                ],
+                                mix(palette.background, color, 0.8),
+                            ));
+                        }
+                    }
+                }
                 bell |= term.take_bell();
                 clipboard_requests.append(&mut term.take_clipboard_requests());
                 let focused_pane = Some(*id) == active_id;
@@ -643,7 +755,137 @@ impl Gfx {
                     } else {
                         None
                     },
+                    hover: match hover {
+                        Some((pid, h, _)) if pid == id => *h,
+                        _ => Hover::default(),
+                    },
+                    highlights: if quick.as_ref().is_some_and(|q| q.pane == *id) {
+                        &quick_highlights
+                    } else if search.as_ref().is_some_and(|s| s.pane == *id) {
+                        &search_highlights
+                    } else {
+                        &[]
+                    },
                 });
+            }
+            if let Some(s) = search
+                && let Some(&(_, area)) = visible.iter().find(|v| v.0 == s.pane)
+            {
+                let cw = fonts.metrics().width as f32;
+                let pad = (8.0 * scale).round();
+                let border = scale.round().max(1.0);
+                let w = (46.0 * cw + 2.0 * pad).min(area.w);
+                let h = ch + 2.0 * pad;
+                let x = (area.x + area.w - w).round();
+                let y = area.y;
+                scene.overlays.push(([x, y, w, h], palette.cursor));
+                scene.overlays.push((
+                    [x + border, y + border, w - 2.0 * border, h - 2.0 * border],
+                    mix(palette.background, palette.foreground, 0.08),
+                ));
+                let status = if s.invalid {
+                    "invalid".to_owned()
+                } else if s.regex {
+                    format!("{} .*", s.status())
+                } else {
+                    s.status()
+                };
+                let status_w = status.chars().count() as f32 * cw;
+                scene.labels.push(Label {
+                    x: x + pad,
+                    y: y + pad,
+                    text: format!("Search: {}\u{258f}", s.query),
+                    color: palette.foreground,
+                    bold: false,
+                    max_x: x + w - pad - status_w - cw,
+                });
+                scene.labels.push(Label {
+                    x: x + w - pad - status_w,
+                    y: y + pad,
+                    text: status,
+                    color: mix(palette.foreground, palette.background, 0.4),
+                    bold: false,
+                    max_x: x + w,
+                });
+            }
+            if let Some(q) = quick
+                && let Some(&(_, area)) = visible.iter().find(|v| v.0 == q.pane)
+            {
+                let cw = fonts.metrics().width as f32;
+                let offset = quick_offset;
+                for item in q.items.iter().filter(|i| i.label.starts_with(&q.typed)) {
+                    let x = area.x + item.start.col as f32 * cw;
+                    let y = area.y + (item.start.line + offset) as f32 * ch;
+                    let w = item.label.chars().count() as f32 * cw;
+                    scene.overlays.push(([x, y, w, ch], palette.cursor));
+                    scene.labels.push(Label {
+                        x,
+                        y,
+                        text: item.label.clone(),
+                        color: palette.background,
+                        bold: true,
+                        max_x: x + w + 1.0,
+                    });
+                }
+            }
+            if let Some(p) = command_palette {
+                let size = window.inner_size();
+                let cw = fonts.metrics().width as f32;
+                let pad = (10.0 * scale).round();
+                let border = scale.round().max(1.0);
+                let line_h = ch + (6.0 * scale).round();
+                let matches = p.matches();
+                let shown = matches.len().min(palette::VISIBLE);
+                let w = (64.0 * cw + 2.0 * pad).min(size.width as f32 - 2.0 * pad);
+                let h = ch + 2.0 * pad + shown as f32 * line_h + if shown > 0 { pad } else { 0.0 };
+                let x = ((size.width as f32 - w) / 2.0).round();
+                let y = (content.y + (24.0 * scale).round()).min(size.height as f32 / 4.0);
+                scene.overlays.push(([x, y, w, h], palette.cursor));
+                scene.overlays.push((
+                    [x + border, y + border, w - 2.0 * border, h - 2.0 * border],
+                    mix(palette.background, palette.foreground, 0.08),
+                ));
+                scene.labels.push(Label {
+                    x: x + pad,
+                    y: y + pad,
+                    text: format!("> {}\u{258f}", p.query),
+                    color: palette.foreground,
+                    bold: true,
+                    max_x: x + w - pad,
+                });
+                let dim = mix(palette.foreground, palette.background, 0.45);
+                let first = p.scroll();
+                for (row, e) in matches.iter().enumerate().skip(first).take(shown) {
+                    let ry = y + ch + 2.0 * pad + (row - first) as f32 * line_h;
+                    let selected = row == p.selected;
+                    if selected {
+                        scene.overlays.push((
+                            [x + border, ry, w - 2.0 * border, line_h],
+                            mix(palette.background, palette.foreground, 0.18),
+                        ));
+                    }
+                    let ty = ry + (line_h - ch) / 2.0;
+                    let key = e.key.clone().unwrap_or_default();
+                    let key_w = key.chars().count() as f32 * cw;
+                    scene.labels.push(Label {
+                        x: x + pad,
+                        y: ty,
+                        text: e.title.clone(),
+                        color: palette.foreground,
+                        bold: selected,
+                        max_x: x + w - pad - key_w - 2.0 * cw,
+                    });
+                    if !key.is_empty() {
+                        scene.labels.push(Label {
+                            x: x + w - pad - key_w,
+                            y: ty,
+                            text: key,
+                            color: dim,
+                            bold: false,
+                            max_x: x + w,
+                        });
+                    }
+                }
             }
             if let Some(confirm) = confirm {
                 let area = match confirm.target {
@@ -777,13 +1019,20 @@ impl Gfx {
                 Ok(fonts) => self.fonts = fonts,
                 Err(e) => eprintln!("odango: font `{}`: {e}", new.font_family),
             }
+            set_font_features(&mut self.fonts, new);
             self.set_font_size(new.font_size);
         } else if new.font_size != old.font_size {
             self.set_font_size(new.font_size);
         }
+        if new.font_features != old.font_features {
+            set_font_features(&mut self.fonts, new);
+        }
         if new.padding != old.padding {
             self.padding = (new.padding * self.window.scale_factor() as f32).round();
             self.resize(self.window.inner_size());
+        }
+        if new.shell_integration != old.shell_integration {
+            enable_shell_integration(new);
         }
         if new.palette != old.palette {
             let colors = term_colors(new);
@@ -1063,6 +1312,215 @@ impl Gfx {
         self.window.request_redraw();
     }
 
+    fn toggle_search(&mut self) {
+        if self.search.take().is_none()
+            && let Some(id) = self.active_id()
+        {
+            let mut search = search::Search::new(id);
+            // Start from the selected text, if any.
+            if let Some(text) = self.active().and_then(|p| p.lock_term().selection_text())
+                && !text.contains('\n')
+            {
+                search.query = text;
+            }
+            if let Some(pane) = self.mux.pane(id) {
+                search.run(&mut pane.lock_term());
+            }
+            self.search = Some(search);
+        }
+        self.window.request_redraw();
+    }
+
+    /// Change the query (or mode) and search again.
+    fn edit_search(&mut self, edit: impl FnOnce(&mut search::Search)) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        edit(search);
+        if let Some(pane) = self.mux.pane(search.pane) {
+            search.run(&mut pane.lock_term());
+        }
+        self.window.request_redraw();
+    }
+
+    /// A key press while searching. Returns false for keys that should be
+    /// handled as usual (terminal shortcuts other than paste).
+    fn search_key(&mut self, event: &winit::event::KeyEvent, config: &Config) -> bool {
+        let mods = mods_of(self.modifiers);
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.search = None;
+                self.window.request_redraw();
+                return true;
+            }
+            Key::Named(NamedKey::Enter | NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+                let older = match &event.logical_key {
+                    Key::Named(NamedKey::ArrowUp) => true,
+                    Key::Named(NamedKey::ArrowDown) => false,
+                    _ => !self.modifiers.shift_key(),
+                };
+                if let Some(pane) = self.mux.pane(search.pane) {
+                    search.step(&mut pane.lock_term(), older);
+                }
+                self.window.request_redraw();
+                return true;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.edit_search(|s| {
+                    s.query.pop();
+                });
+                return true;
+            }
+            Key::Character(c) if self.modifiers.alt_key() && c.eq_ignore_ascii_case("r") => {
+                self.edit_search(|s| s.regex = !s.regex);
+                return true;
+            }
+            _ => {}
+        }
+        match key_action(event, mods, &config.keys) {
+            Some(Action::Paste | Action::PastePrimary) => {
+                let primary = key_action(event, mods, &config.keys) == Some(Action::PastePrimary);
+                if let Some(text) = self.clipboard.load(primary) {
+                    let line = text.lines().next().unwrap_or("").to_owned();
+                    self.edit_search(|s| s.query.push_str(&line));
+                }
+                return true;
+            }
+            Some(_) => return false,
+            None => {}
+        }
+        if !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && let Some(text) = &event.text
+            && !text.chars().any(char::is_control)
+        {
+            let text = text.to_string();
+            self.edit_search(|s| s.query.push_str(&text));
+        }
+        // Everything else is swallowed while the search bar is open.
+        true
+    }
+
+    fn start_quick(&mut self, mode: quick::Mode) {
+        let Some(id) = self.active_id() else { return };
+        let Some(pane) = self.mux.pane(id) else {
+            return;
+        };
+        self.quick = quick::QuickSelect::new(id, mode, &pane.lock_term());
+        self.window.request_redraw();
+    }
+
+    /// A key press while quick select labels are shown (all keys go to it).
+    fn quick_key(&mut self, event: &winit::event::KeyEvent) {
+        self.window.request_redraw();
+        let Some(q) = &mut self.quick else { return };
+        let c = match &event.logical_key {
+            Key::Character(s) if !self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                s.chars().next()
+            }
+            Key::Named(NamedKey::Shift) => return,
+            _ => None,
+        };
+        let Some(c) = c.filter(char::is_ascii_alphabetic) else {
+            self.quick = None;
+            return;
+        };
+        match q.type_char(c) {
+            quick::Pick::More => {}
+            quick::Pick::None => self.quick = None,
+            quick::Pick::Item(text, upper) => {
+                let mode = q.mode;
+                self.quick = None;
+                if mode == quick::Mode::OpenUrl {
+                    open_url(&text);
+                } else if upper {
+                    let bracketed = self
+                        .active()
+                        .is_some_and(|p| p.lock_term().modes().bracketed_paste);
+                    self.write_input(&input::paste_bytes(&text, bracketed));
+                } else {
+                    self.clipboard.store(true, text.clone());
+                    self.clipboard.store(false, text);
+                }
+            }
+        }
+    }
+
+    /// A key press while the command palette is open (all keys go to it).
+    fn palette_key(&mut self, event: &winit::event::KeyEvent, config: &Config) {
+        let mods = mods_of(self.modifiers);
+        let Some(p) = &mut self.command_palette else {
+            return;
+        };
+        self.window.request_redraw();
+        let ctrl = self.modifiers.control_key();
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.command_palette = None,
+            Key::Named(NamedKey::Enter) => {
+                let action = p.chosen();
+                self.command_palette = None;
+                if let Some(action) = action {
+                    self.do_action(action, config);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => p.move_selection(-1),
+            Key::Named(NamedKey::ArrowDown) => p.move_selection(1),
+            Key::Named(NamedKey::Tab) => {
+                p.move_selection(if self.modifiers.shift_key() { -1 } else { 1 })
+            }
+            Key::Character(c)
+                if ctrl && c.eq_ignore_ascii_case("p") && !self.modifiers.shift_key() =>
+            {
+                p.move_selection(-1)
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("n") => p.move_selection(1),
+            Key::Named(NamedKey::Backspace) => {
+                let mut q = p.query.clone();
+                q.pop();
+                p.set_query(q);
+            }
+            _ => {
+                if key_action(event, mods, &config.keys) == Some(Action::CommandPalette) {
+                    self.command_palette = None;
+                } else if !ctrl
+                    && !self.modifiers.alt_key()
+                    && let Some(text) = &event.text
+                    && !text.chars().any(char::is_control)
+                {
+                    let q = format!("{}{text}", p.query);
+                    p.set_query(q);
+                }
+            }
+        }
+    }
+
+    fn jump_prompt(&mut self, delta: isize) {
+        if let Some(pane) = self.active() {
+            pane.lock_term().scroll_to_prompt(delta);
+        }
+        self.window.request_redraw();
+    }
+
+    /// Select the last command's output and copy it to the clipboard.
+    fn copy_last_output(&mut self) {
+        let Some(pane) = self.active() else { return };
+        let mut term = pane.lock_term();
+        let Some((first, last)) = term.last_output() else {
+            return;
+        };
+        term.select_lines(first, last);
+        let text = term.selection_text();
+        drop(term);
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            self.clipboard.store(false, text.clone());
+            self.clipboard.store(true, text);
+        }
+        self.window.request_redraw();
+    }
+
     fn do_action(&mut self, action: Action, config: &Config) {
         match action {
             Action::Copy => self.copy_selection(false),
@@ -1087,6 +1545,19 @@ impl Gfx {
             Action::ScrollPageDown => self.scroll_page(false),
             Action::ScrollToTop => self.scroll_to_edge(true),
             Action::ScrollToBottom => self.scroll_to_edge(false),
+            Action::JumpPromptUp => self.jump_prompt(-1),
+            Action::JumpPromptDown => self.jump_prompt(1),
+            Action::CopyLastOutput => self.copy_last_output(),
+            Action::Search => self.toggle_search(),
+            Action::QuickSelect => self.start_quick(quick::Mode::Copy),
+            Action::OpenUrl => self.start_quick(quick::Mode::OpenUrl),
+            Action::CommandPalette => {
+                self.command_palette = match self.command_palette {
+                    Some(_) => None,
+                    None => Some(palette::Palette::new(&config.keys)),
+                };
+                self.window.request_redraw();
+            }
         }
     }
 
@@ -1096,6 +1567,20 @@ impl Gfx {
         if pressed && self.confirm.is_some() {
             self.consumed_keys.push(event.physical_key);
             self.confirm_key(event, config);
+            return;
+        }
+        if pressed && self.quick.is_some() {
+            self.consumed_keys.push(event.physical_key);
+            self.quick_key(event);
+            return;
+        }
+        if pressed && self.command_palette.is_some() {
+            self.consumed_keys.push(event.physical_key);
+            self.palette_key(event, config);
+            return;
+        }
+        if pressed && self.search.is_some() && self.search_key(event, config) {
+            self.consumed_keys.push(event.physical_key);
             return;
         }
         // Terminal shortcuts are never sent to the application, and neither
@@ -1259,6 +1744,24 @@ impl Gfx {
             self.answer(false);
             return;
         }
+        if pressed && self.quick.take().is_some() {
+            self.window.request_redraw();
+            return;
+        }
+        if pressed && self.command_palette.take().is_some() {
+            self.window.request_redraw();
+            return;
+        }
+        if button == MouseButton::Left {
+            if pressed && let Some((_, _, uri)) = &self.hover {
+                open_url(uri);
+                self.mouse.link_click = true;
+                return;
+            }
+            if !pressed && std::mem::take(&mut self.mouse.link_click) {
+                return;
+            }
+        }
 
         if pressed {
             if let Some(i) = self
@@ -1347,6 +1850,55 @@ impl Gfx {
         self.window.request_redraw();
     }
 
+    /// Find the link under the pointer while Ctrl is held (an OSC 8 link,
+    /// else a URL in the text) and underline it.
+    fn update_hover(&mut self) {
+        let new = if self.modifiers.control_key() && !self.modifiers.shift_key() {
+            self.link_at(self.mouse.pos)
+        } else {
+            None
+        };
+        let same = match (&self.hover, &new) {
+            (Some(a), Some(b)) => a.0 == b.0 && a.1 == b.1,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.hover = new;
+            self.window.request_redraw();
+        }
+        let over_gap = self
+            .gaps
+            .iter()
+            .find(|g| g.contains(self.mouse.pos.0 as f32, self.mouse.pos.1 as f32));
+        self.window.set_cursor(match over_gap {
+            Some(g) if g.w <= g.h => CursorIcon::RowResize,
+            Some(_) => CursorIcon::ColResize,
+            None if self.hover.is_some() => CursorIcon::Pointer,
+            None => CursorIcon::Text,
+        });
+    }
+
+    fn link_at(&self, pos: (f64, f64)) -> Option<(PaneId, Hover, String)> {
+        let (id, col, row) = self.hit_test(pos)?;
+        let pane = self.mux.pane(id)?;
+        let term = pane.lock_term();
+        let cell = term.visible_row(row).cells.get(col)?;
+        if let Some(link) = term.hyperlink(cell) {
+            let hover = Hover {
+                link: term.link_id(cell),
+                span: None,
+            };
+            return Some((id, hover, link.uri.clone()));
+        }
+        let (url, a, b) = term.url_at(term.viewport_point(col, row))?;
+        let hover = Hover {
+            link: 0,
+            span: Some((a, b)),
+        };
+        Some((id, hover, url))
+    }
+
     fn mouse_moved(&mut self, pos: (f64, f64)) {
         self.mouse.pos = pos;
         if let Some(i) = self.mouse.dragging {
@@ -1358,23 +1910,9 @@ impl Gfx {
             self.window.request_redraw();
             return;
         }
-        if let Some(g) = self
-            .gaps
-            .iter()
-            .find(|g| g.contains(pos.0 as f32, pos.1 as f32))
-        {
-            let icon = if g.w <= g.h {
-                CursorIcon::RowResize
-            } else {
-                CursorIcon::ColResize
-            };
-            self.window.set_cursor(icon);
-        } else {
-            self.window.set_cursor(CursorIcon::Text);
-        }
-
         let Some((id, col, row)) = self.hit_test(pos) else {
             self.mouse.pane = None;
+            self.update_hover();
             return;
         };
         let moved = self.mouse.pane != Some(id) || self.mouse.cell != (col, row);
@@ -1383,6 +1921,7 @@ impl Gfx {
         if !moved {
             return;
         }
+        self.update_hover();
         if let Some((target, modes)) = self.reporting_mouse() {
             match (modes.mouse, self.mouse.held) {
                 (MouseMode::Motion, held) => self.report_mouse(
@@ -1467,7 +2006,64 @@ impl Gfx {
 
     /// A pane's shell exited: drop it, and its tab when it was the last one.
     /// Returns true when nothing is left.
+    /// New output in pane `id`: forward its notifications (OSC 9 / 777)
+    /// unless the user is looking at it.
+    fn pane_output(&mut self, id: PaneId, config: &Config) {
+        let Some(pane) = self.mux.pane(id) else {
+            return;
+        };
+        let (notifications, finished, title) = {
+            let mut term = pane.lock_term();
+            let n = term.take_notifications();
+            let f = term.take_finished_commands();
+            let title = if f.is_empty() {
+                None
+            } else {
+                term.title().map(str::to_owned)
+            };
+            (n, f, title)
+        };
+        let threshold = config.notify_command_seconds;
+        let long: Vec<_> = finished
+            .into_iter()
+            .filter(|c| threshold > 0.0 && c.elapsed.as_secs_f32() >= threshold)
+            .collect();
+        if notifications.is_empty() && long.is_empty() {
+            return;
+        }
+        let watching = self.focused && self.visible.iter().any(|v| v.0 == id);
+        if watching {
+            return;
+        }
+        for n in notifications {
+            odango_config::notify::send(&n.title, &n.body);
+        }
+        for c in long {
+            let status = match c.status {
+                Some(0) => "succeeded".to_owned(),
+                Some(n) => format!("failed (exit {n})"),
+                None => "finished".to_owned(),
+            };
+            let secs = c.elapsed.as_secs();
+            let took = if secs >= 60 {
+                format!("{}m {}s", secs / 60, secs % 60)
+            } else {
+                format!("{secs}s")
+            };
+            let summary = title.as_deref().unwrap_or("Command");
+            odango_config::notify::send(summary, &format!("Command {status} after {took}"));
+        }
+        self.window
+            .request_user_attention(Some(UserAttentionType::Informational));
+    }
+
     fn pane_exited(&mut self, id: PaneId) -> bool {
+        if self.quick.as_ref().is_some_and(|q| q.pane == id) {
+            self.quick = None;
+        }
+        if self.search.as_ref().is_some_and(|s| s.pane == id) {
+            self.search = None;
+        }
         if self
             .confirm
             .as_ref()
@@ -1521,7 +2117,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let Some(gfx) = &mut self.gfx else { return };
         match event {
-            UserEvent::Mux(MuxEvent::Wakeup(_)) => gfx.window.request_redraw(),
+            UserEvent::Mux(MuxEvent::Wakeup(id)) => {
+                gfx.pane_output(id, &self.config);
+                gfx.window.request_redraw();
+            }
             UserEvent::Mux(MuxEvent::Exited(id)) => {
                 if gfx.pane_exited(id) {
                     event_loop.exit();
@@ -1584,7 +2183,10 @@ impl ApplicationHandler<UserEvent> for App {
                 gfx.reset_blink();
                 gfx.window.request_redraw();
             }
-            WindowEvent::ModifiersChanged(m) => gfx.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                gfx.modifiers = m.state();
+                gfx.update_hover();
+            }
             WindowEvent::KeyboardInput { event, .. } => gfx.key(&event, &self.config),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
                 // The compositor reports the (often empty) preedit state
@@ -1599,6 +2201,16 @@ impl ApplicationHandler<UserEvent> for App {
                 gfx.preedit = None;
                 if gfx.confirm.is_some() {
                     gfx.answer(text.eq_ignore_ascii_case("y"));
+                    return;
+                }
+                if let Some(p) = &mut gfx.command_palette {
+                    let q = format!("{}{text}", p.query);
+                    p.set_query(q);
+                    gfx.window.request_redraw();
+                    return;
+                }
+                if gfx.search.is_some() {
+                    gfx.edit_search(|s| s.query.push_str(&text));
                     return;
                 }
                 gfx.write_input(text.as_bytes());
@@ -1686,6 +2298,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("odango {} 🍡", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // Hidden: the training load for `nix build .#pgo`.
+    if std::env::args().any(|a| a == "--pgo-workload") {
+        odango_term::workload::run();
+        return Ok(());
+    }
 
     let trace = std::env::var_os("ODANGO_TRACE_STARTUP").is_some();
     let trace_at = |phase: &str| {
@@ -1736,6 +2353,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // driver's `dlopen` to finish only if it needs the loader lock — here, on
     // the main thread, that costs nothing the GL thread is waiting on.)
     // The size is a guess; the pane is resized as soon as the window exists.
+    enable_shell_integration(&config);
+    trace_at("shell integration");
     let early_pty = Some(odango_mux::Pty::spawn(
         config.shell.as_deref().map(std::ffi::OsStr::new),
         PaneSize {

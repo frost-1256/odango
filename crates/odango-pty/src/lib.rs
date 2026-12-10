@@ -1,5 +1,7 @@
 //! PTY spawning and I/O.
 
+pub mod integration;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -63,6 +65,16 @@ impl Pty {
         size: WinSize,
         cwd: Option<&std::path::Path>,
     ) -> io::Result<Self> {
+        Self::spawn_env(program, size, cwd, &[])
+    }
+
+    /// [`Pty::spawn_in`] with extra environment variables for the child.
+    pub fn spawn_env(
+        program: Option<&OsStr>,
+        size: WinSize,
+        cwd: Option<&std::path::Path>,
+        env: &[(&str, &OsStr)],
+    ) -> io::Result<Self> {
         let master =
             rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         rustix::pty::grantpt(&master)?;
@@ -98,6 +110,8 @@ impl Pty {
         for name in PRIVATE_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             cmd.env_remove(name);
         }
+        cmd.envs(env.iter().copied());
+        integration::apply(&mut cmd, program);
         unsafe {
             // Runs in the child between fork and exec: only async-signal-safe syscalls.
             cmd.pre_exec(|| {

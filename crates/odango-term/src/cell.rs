@@ -1,5 +1,5 @@
 /// A terminal color as written by the application. Resolved to RGB by the renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Color {
     #[default]
     Default,

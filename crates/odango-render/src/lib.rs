@@ -13,7 +13,8 @@ use glow::HasContext;
 use odango_config::{Config, Rgb};
 use odango_font::{CellMetrics, FaceId, FontSet};
 use odango_term::{
-    COLOR_BG, COLOR_COUNT, COLOR_CURSOR, COLOR_FG, Color, CursorShape, Flags, Term, UnderlineStyle,
+    COLOR_BG, COLOR_COUNT, COLOR_CURSOR, COLOR_FG, Color, CursorShape, Flags, Point, Term,
+    UnderlineStyle,
 };
 
 use atlas::{GlyphAtlas, Kind};
@@ -98,6 +99,42 @@ pub struct PaneView<'a> {
     pub cursor_blink_on: bool,
     /// IME composition text, drawn at the cursor.
     pub preedit: Option<&'a str>,
+    /// The link under the pointer, underlined.
+    pub hover: Hover,
+    /// Search matches to highlight, in content coordinates.
+    pub highlights: &'a [Highlight],
+}
+
+/// A highlighted run of cells (a search match), first to last cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    pub start: Point,
+    pub end: Point,
+    /// The selected match (drawn stronger).
+    pub current: bool,
+}
+
+/// A link under the pointer: every cell of an OSC 8 link (`link`, from
+/// `Term::link_id`; 0 = none) and/or a span of cells (a URL found in the
+/// text), from its first to its last cell, in content coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hover {
+    pub link: u32,
+    pub span: Option<(Point, Point)>,
+}
+
+impl Hover {
+    /// Columns of content line `line` inside `span`.
+    fn span_cols(&self, line: isize, cols: usize) -> std::ops::Range<usize> {
+        match self.span {
+            Some((a, b)) if (a.line..=b.line).contains(&line) => {
+                let from = if line == a.line { a.col } else { 0 };
+                let to = if line == b.line { b.col + 1 } else { cols };
+                from..to
+            }
+            _ => 0..0,
+        }
+    }
 }
 
 /// A line of UI text (tab titles), laid out on the cell grid from `x`, `y`.
@@ -278,11 +315,45 @@ impl Renderer {
         // A block cursor inverts the cell; other shapes are drawn on top.
         let block_cursor = show_cursor && pane.focused && modes.cursor_shape == CursorShape::Block;
 
+        let top = -(term.display_offset() as isize);
+        let bottom = top + term.rows() as isize - 1;
+        let highlights: Vec<&Highlight> = pane
+            .highlights
+            .iter()
+            .filter(|h| h.end.line >= top && h.start.line <= bottom)
+            .collect();
+        let match_bg = mix_rgb(palette.background, palette.ansi[3], 0.35);
+        let mut row_highlights: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let ligatures = fonts.has_ligatures();
+        let mut run_glyphs: Vec<Option<Option<u16>>> = Vec::new();
+        let mut run_text = String::new();
         for y in 0..term.rows() {
             let row = term.visible_row(y);
             let py = oy + y as f32 * ch;
             let selected = selection.row(y);
+            let line = top + y as isize;
+            if ligatures {
+                shape_row(fonts, row, &mut run_glyphs, &mut run_text);
+            }
+            row_highlights.clear();
+            for h in &highlights {
+                if (h.start.line..=h.end.line).contains(&line) {
+                    let from = if line == h.start.line { h.start.col } else { 0 };
+                    let to = if line == h.end.line {
+                        h.end.col + 1
+                    } else {
+                        row.cells.len()
+                    };
+                    row_highlights.push((from..to, h.current));
+                }
+            }
+            let hover_cols = pane
+                .hover
+                .span_cols(y as isize - term.display_offset() as isize, row.cells.len());
+            // Second half of a flag drawn across two single-width cells.
+            let mut flag_half = false;
             for (x, cell) in row.cells.iter().enumerate() {
+                let after_flag = std::mem::take(&mut flag_half);
                 if cell.flags.contains(Flags::WIDE_SPACER) {
                     continue;
                 }
@@ -294,6 +365,14 @@ impl Renderer {
                 };
 
                 let (mut fg, mut bg) = colors.resolve(cell.fg, cell.bg, cell.flags);
+                if let Some((_, current)) = row_highlights.iter().find(|(r, _)| r.contains(&x)) {
+                    if *current {
+                        bg = palette.ansi[3];
+                        fg = palette.background;
+                    } else {
+                        bg = match_bg;
+                    }
+                }
                 if selected.as_ref().is_some_and(|r| r.contains(&x)) {
                     bg = palette.selection_background;
                     if let Some(sfg) = palette.selection_foreground {
@@ -327,6 +406,10 @@ impl Renderer {
                         _ => fg,
                     };
                     self.push_underline(cell.flags.underline_style(), px, py, cw * span, &m, color);
+                } else if hover_cols.contains(&x)
+                    || (pane.hover.link != 0 && term.link_id(cell) == pane.hover.link)
+                {
+                    self.push_underline(UnderlineStyle::Single, px, py, cw * span, &m, fg);
                 }
                 if cell.flags.contains(Flags::STRIKE) {
                     let t = m.stroke_thickness as f32;
@@ -343,11 +426,68 @@ impl Renderer {
                     continue;
                 }
                 let bold = cell.flags.contains(Flags::BOLD);
+                if let Some(Some(over)) = run_glyphs.get(x).filter(|_| ligatures) {
+                    // Shaped (ligature / contextual alternate); `None` = part
+                    // of the ligature drawn in an earlier cell.
+                    if let Some(gid) = *over {
+                        match self.face_glyph(fonts, 0, gid, bold) {
+                            Ok(Some(g)) => {
+                                self.foregrounds
+                                    .push(place_glyph(&g, px, py, cw * span, &m, fg))
+                            }
+                            Ok(None) => {}
+                            Err(()) => return false,
+                        }
+                    }
+                    continue;
+                }
                 match term.cluster(cell) {
                     None if cell.ch == ' ' => {}
+                    // Outside mode 2027 each regional indicator is its own
+                    // cell; a pair still shows as one flag over both.
+                    None if is_regional_indicator(cell.ch) && after_flag => {}
+                    None if is_regional_indicator(cell.ch)
+                        && let Some(next) = row.cells.get(x + 1)
+                        && is_regional_indicator(next.ch)
+                        && term.cluster(next).is_none()
+                        && let Some(glyphs) =
+                            fonts.shape_cluster(&String::from_iter([cell.ch, next.ch])) =>
+                    {
+                        flag_half = true;
+                        for g in glyphs.iter() {
+                            match self.face_glyph(fonts, g.face, g.glyph, bold) {
+                                Ok(Some(e)) => self.foregrounds.push(place_glyph(
+                                    &e,
+                                    px + g.x,
+                                    py - g.y,
+                                    cw * 2.0,
+                                    &m,
+                                    fg,
+                                )),
+                                Ok(None) => {}
+                                Err(()) => return false,
+                            }
+                        }
+                    }
                     None => {
                         if !self.push_glyph(fonts, cell.ch, bold, px, py, cw * span, &m, fg) {
                             return false;
+                        }
+                    }
+                    Some(cluster) if let Some(glyphs) = fonts.shape_cluster(cluster) => {
+                        for g in glyphs.iter() {
+                            match self.face_glyph(fonts, g.face, g.glyph, bold) {
+                                Ok(Some(e)) => self.foregrounds.push(place_glyph(
+                                    &e,
+                                    px + g.x,
+                                    py - g.y,
+                                    cw * span,
+                                    &m,
+                                    fg,
+                                )),
+                                Ok(None) => {}
+                                Err(()) => return false,
+                            }
                         }
                     }
                     Some(cluster) => {
@@ -596,22 +736,29 @@ impl Renderer {
         }
         let entry = match fonts.lookup(c) {
             None => None,
-            Some((face, gid)) => {
-                let key = (face, gid, bold);
-                match self.glyphs.get(&key) {
-                    Some(&e) => e,
-                    None => {
-                        let e = self.upload(fonts, face, gid, bold)?;
-                        self.glyphs.insert(key, e);
-                        e
-                    }
-                }
-            }
+            Some((face, gid)) => self.face_glyph(fonts, face, gid, bold)?,
         };
         if c.is_ascii() {
             self.ascii[bold as usize][c as usize] = Some(entry);
         }
         Ok(entry)
+    }
+
+    /// A glyph by id (from shaping), cached like character glyphs.
+    fn face_glyph(
+        &mut self,
+        fonts: &mut FontSet,
+        face: FaceId,
+        gid: u16,
+        bold: bool,
+    ) -> Result<Option<GlyphEntry>, ()> {
+        let key = (face, gid, bold);
+        if let Some(&e) = self.glyphs.get(&key) {
+            return Ok(e);
+        }
+        let e = self.upload(fonts, face, gid, bold)?;
+        self.glyphs.insert(key, e);
+        Ok(e)
     }
 
     /// `Some` if `c` is drawn by [`sprites`] (cached like font glyphs).
@@ -943,3 +1090,50 @@ void main() {
     }
 }
 "#;
+
+/// `a` blended towards `b` by `t`.
+fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// Shape the runs of plain ASCII cells in `row` (ligatures): afterwards
+/// `out[x]` is `Some(glyph choice)` for cells whose glyph shaping changed.
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn shape_row(
+    fonts: &mut FontSet,
+    row: &odango_term::Row,
+    out: &mut Vec<Option<Option<u16>>>,
+    text: &mut String,
+) {
+    out.clear();
+    out.resize(row.cells.len(), None);
+    let plain = |c: &odango_term::Cell| {
+        c.ch.is_ascii_graphic() || c.ch == ' ' && !c.flags.contains(Flags::WIDE_SPACER)
+    };
+    let end = row.occupied().min(row.cells.len());
+    let mut x = 0;
+    while x < end {
+        if !plain(&row.cells[x]) {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        text.clear();
+        while x < end && plain(&row.cells[x]) {
+            text.push(row.cells[x].ch);
+            x += 1;
+        }
+        if x - start < 2 {
+            continue;
+        }
+        if let Some(glyphs) = fonts.shape_run(text) {
+            for (i, g) in glyphs.iter().enumerate() {
+                out[start + i] = Some(*g);
+            }
+        }
+    }
+}

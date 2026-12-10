@@ -39,6 +39,19 @@ pub enum Action {
     ScrollPageDown,
     ScrollToTop,
     ScrollToBottom,
+    /// Scroll to the previous / next shell prompt (shell integration).
+    JumpPromptUp,
+    JumpPromptDown,
+    /// Select and copy the last command's output (shell integration).
+    CopyLastOutput,
+    /// Search the scrollback.
+    Search,
+    /// Run any action by name.
+    CommandPalette,
+    /// Label URLs, paths, hashes on screen; a label copies one.
+    QuickSelect,
+    /// Label the URLs on screen; a label opens one.
+    OpenUrl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,9 +62,92 @@ pub enum Dir {
     Down,
 }
 
+/// Actions without a parameter: config name, action, title.
+const SIMPLE: &[(&str, Action, &str)] = {
+    use Action::*;
+    &[
+        ("copy", Copy, "Copy"),
+        ("paste", Paste, "Paste"),
+        ("paste_primary", PastePrimary, "Paste primary selection"),
+        ("new_tab", NewTab, "New tab"),
+        ("close_pane", ClosePane, "Close pane"),
+        ("next_tab", NextTab, "Next tab"),
+        ("prev_tab", PrevTab, "Previous tab"),
+        ("move_tab_left", MoveTabLeft, "Move tab left"),
+        ("move_tab_right", MoveTabRight, "Move tab right"),
+        ("split_right", SplitRight, "Split right"),
+        ("split_down", SplitDown, "Split down"),
+        ("toggle_zoom", ToggleZoom, "Zoom pane"),
+        ("font_bigger", FontBigger, "Font bigger"),
+        ("font_smaller", FontSmaller, "Font smaller"),
+        ("font_reset", FontReset, "Font reset"),
+        ("scroll_page_up", ScrollPageUp, "Scroll half a page up"),
+        (
+            "scroll_page_down",
+            ScrollPageDown,
+            "Scroll half a page down",
+        ),
+        ("scroll_to_top", ScrollToTop, "Scroll to top"),
+        ("scroll_to_bottom", ScrollToBottom, "Scroll to bottom"),
+        ("jump_prompt_up", JumpPromptUp, "Jump to previous prompt"),
+        ("jump_prompt_down", JumpPromptDown, "Jump to next prompt"),
+        (
+            "copy_last_output",
+            CopyLastOutput,
+            "Copy last command output",
+        ),
+        ("search", Search, "Search scrollback"),
+        ("command_palette", CommandPalette, "Command palette"),
+        ("quick_select", QuickSelect, "Quick select (copy)"),
+        ("open_url", OpenUrl, "Open URL on screen"),
+    ]
+};
+
 impl Action {
+    /// Every action: config name, action and a title (command palette).
+    pub fn all() -> Vec<(String, Action, String)> {
+        let mut out: Vec<_> = SIMPLE
+            .iter()
+            .map(|&(n, a, t)| (n.to_owned(), a, t.to_owned()))
+            .collect();
+        for (d, dir, title) in [
+            ("left", Dir::Left, "left"),
+            ("right", Dir::Right, "right"),
+            ("up", Dir::Up, "up"),
+            ("down", Dir::Down, "down"),
+        ] {
+            out.push((
+                format!("focus_{d}"),
+                Action::Focus(dir),
+                format!("Focus pane {title}"),
+            ));
+            out.push((
+                format!("resize_{d}"),
+                Action::Resize(dir),
+                format!("Resize pane {title}"),
+            ));
+        }
+        for n in 1..=9u8 {
+            out.push((
+                format!("goto_tab_{n}"),
+                Action::GotoTab(n),
+                format!("Go to tab {n}"),
+            ));
+        }
+        out
+    }
+
     fn parse(name: &str) -> Option<Self> {
-        use Action::*;
+        if let Some(&(_, a, _)) = SIMPLE.iter().find(|(n, ..)| *n == name) {
+            return Some(a);
+        }
+        if let Some(n) = name.strip_prefix("goto_tab_") {
+            return n
+                .parse()
+                .ok()
+                .filter(|n| (1..=99).contains(n))
+                .map(Action::GotoTab);
+        }
         let dir = |d: &str| match d {
             "left" => Some(Dir::Left),
             "right" => Some(Dir::Right),
@@ -59,39 +155,13 @@ impl Action {
             "down" => Some(Dir::Down),
             _ => None,
         };
-        Some(match name {
-            "copy" => Copy,
-            "paste" => Paste,
-            "paste_primary" => PastePrimary,
-            "new_tab" => NewTab,
-            "close_pane" => ClosePane,
-            "next_tab" => NextTab,
-            "prev_tab" => PrevTab,
-            "move_tab_left" => MoveTabLeft,
-            "move_tab_right" => MoveTabRight,
-            "split_right" => SplitRight,
-            "split_down" => SplitDown,
-            "toggle_zoom" => ToggleZoom,
-            "font_bigger" => FontBigger,
-            "font_smaller" => FontSmaller,
-            "font_reset" => FontReset,
-            "scroll_page_up" => ScrollPageUp,
-            "scroll_page_down" => ScrollPageDown,
-            "scroll_to_top" => ScrollToTop,
-            "scroll_to_bottom" => ScrollToBottom,
-            _ => {
-                if let Some(n) = name.strip_prefix("goto_tab_") {
-                    return n.parse().ok().filter(|n| (1..=99).contains(n)).map(GotoTab);
-                }
-                if let Some(d) = name.strip_prefix("focus_") {
-                    return dir(d).map(Focus);
-                }
-                if let Some(d) = name.strip_prefix("resize_") {
-                    return dir(d).map(Resize);
-                }
-                return None;
-            }
-        })
+        if let Some(d) = name.strip_prefix("focus_") {
+            return dir(d).map(Action::Focus);
+        }
+        if let Some(d) = name.strip_prefix("resize_") {
+            return dir(d).map(Action::Resize);
+        }
+        None
     }
 }
 
@@ -104,6 +174,27 @@ pub struct KeyCombo {
     pub logo: bool,
     /// Lowercase character (`t`, `1`, `=`) or key name (`tab`, `pageup`).
     pub key: String,
+}
+
+impl std::fmt::Display for KeyCombo {
+    /// `Ctrl+Shift+T`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (on, name) in [
+            (self.ctrl, "Ctrl+"),
+            (self.alt, "Alt+"),
+            (self.shift, "Shift+"),
+            (self.logo, "Super+"),
+        ] {
+            if on {
+                f.write_str(name)?;
+            }
+        }
+        let mut chars = self.key.chars();
+        match chars.next() {
+            Some(c) => write!(f, "{}{}", c.to_uppercase(), chars.as_str()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl KeyCombo {
@@ -210,6 +301,13 @@ impl Default for Keybindings {
             ("shift+pagedown", ScrollPageDown),
             ("shift+home", ScrollToTop),
             ("shift+end", ScrollToBottom),
+            ("ctrl+shift+k", JumpPromptUp),
+            ("ctrl+shift+j", JumpPromptDown),
+            ("ctrl+shift+g", CopyLastOutput),
+            ("ctrl+shift+f", Search),
+            ("ctrl+shift+p", CommandPalette),
+            ("ctrl+shift+space", QuickSelect),
+            ("ctrl+shift+l", OpenUrl),
         ]
         .into_iter()
         .map(|(k, a)| (KeyCombo::parse(k).expect(k), a))
@@ -223,6 +321,14 @@ impl Default for Keybindings {
 }
 
 impl Keybindings {
+    /// The first key bound to `action`.
+    pub fn key_for(&self, action: Action) -> Option<&KeyCombo> {
+        self.bindings
+            .iter()
+            .find(|&&(_, a)| a == action)
+            .map(|(k, _)| k)
+    }
+
     pub fn lookup(&self, combo: &KeyCombo) -> Option<Action> {
         self.bindings
             .iter()
@@ -256,6 +362,20 @@ impl Keybindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_action_round_trips() {
+        for (name, action, title) in Action::all() {
+            assert_eq!(Action::parse(&name), Some(action), "{name}");
+            assert!(!title.is_empty());
+        }
+        let k = Keybindings::default();
+        assert_eq!(
+            k.key_for(Action::NewTab).unwrap().to_string(),
+            "Ctrl+Shift+T"
+        );
+        assert_eq!(k.key_for(Action::NextTab).unwrap().to_string(), "Ctrl+Tab");
+    }
 
     #[test]
     fn parse_combos() {

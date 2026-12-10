@@ -12,6 +12,9 @@
 
 mod cache;
 mod mmap;
+mod shape;
+
+pub use shape::{PlacedGlyph, parse_features};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,9 +39,21 @@ struct Face {
 }
 
 impl Face {
+    /// Whether the font has color glyph tables.
+    fn is_color(&self) -> bool {
+        let font = self.font();
+        [*b"COLR", *b"CBDT", *b"sbix"]
+            .iter()
+            .any(|t| font.table(u32::from_be_bytes(*t)).is_some())
+    }
+
     fn load(path: &Path, index: u32) -> Option<Self> {
         let data = Mmap::open(path).ok()?;
-        let offset = swash::FontDataRef::new(&data)?.get(index as usize)?.offset;
+        // fontconfig gives variable font instances as `instance << 16 | face`;
+        // the face's default instance is used.
+        let offset = swash::FontDataRef::new(&data)?
+            .get((index & 0xffff) as usize)?
+            .offset;
         Some(Self {
             path: path.to_owned(),
             index,
@@ -84,11 +99,14 @@ pub struct FontSet {
     metrics: CellMetrics,
     /// char -> face that has it (None = no font has it).
     lookup_cache: HashMap<char, Option<(FaceId, GlyphId)>>,
+    /// Like `lookup_cache`, preferring color fonts (emoji presentation).
+    emoji_cache: HashMap<char, Option<(FaceId, GlyphId)>>,
     scale: ScaleContext,
     family: String,
     cache: MatchCache,
     /// Fallback fonts from earlier runs that have not been loaded yet.
     known_fallbacks: Vec<(PathBuf, u32)>,
+    shaping: shape::Shaping,
 }
 
 impl FontSet {
@@ -119,12 +137,26 @@ impl FontSet {
                 stroke_thickness: 1,
             },
             lookup_cache: HashMap::new(),
+            emoji_cache: HashMap::new(),
             scale: ScaleContext::new(),
             family: family.to_owned(),
             cache,
             known_fallbacks,
+            shaping: shape::Shaping::default(),
         };
         set.set_size(16.0);
+        Ok(set)
+    }
+
+    /// A set whose primary font is the file at `path` (face `index`).
+    pub fn from_file(path: &Path, index: u32, size_px: f32) -> Result<Self, String> {
+        let face = Face::load(path, index)
+            .ok_or_else(|| format!("failed to load font {}", path.display()))?;
+        let mut set = Self::load("monospace")?;
+        set.faces[0] = face;
+        set.lookup_cache.clear();
+        set.emoji_cache.clear();
+        set.set_size(size_px);
         Ok(set)
     }
 
@@ -138,6 +170,7 @@ impl FontSet {
     /// Change the pixel size. Rasterized glyphs held by the caller become stale.
     pub fn set_size(&mut self, size_px: f32) {
         self.size_px = size_px;
+        self.shaping.size_changed();
         self.metrics = cell_metrics(&self.faces[0].font(), size_px);
     }
 
@@ -181,6 +214,27 @@ impl FontSet {
         // Ask fontconfig for a font that covers this character.
         let (path, index) = fc_match(&self.family, Some(c))?;
         self.add_face(&path, index, c, true)
+    }
+
+    /// Like [`FontSet::lookup`], but prefers a color font, for characters
+    /// followed by VS16 (emoji presentation).
+    pub fn lookup_emoji(&mut self, c: char) -> Option<(FaceId, GlyphId)> {
+        if let Some(&hit) = self.emoji_cache.get(&c) {
+            return hit;
+        }
+        let in_color_face = self.faces.iter().enumerate().find_map(|(i, face)| {
+            let gid = face.font().charmap().map(c);
+            (gid != 0 && face.is_color()).then_some((i as FaceId, gid))
+        });
+        let hit = in_color_face
+            .or_else(|| {
+                let (path, index) = fc_match("emoji", Some(c))?;
+                let hit = self.add_face(&path, index, c, true)?;
+                self.faces[hit.0 as usize].is_color().then_some(hit)
+            })
+            .or_else(|| self.lookup(c));
+        self.emoji_cache.insert(c, hit);
+        hit
     }
 
     /// Load a face (if new) and return it when it has `c`.
