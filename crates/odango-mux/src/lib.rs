@@ -5,6 +5,8 @@
 //! (`docs/DESIGN.md` §5.3). Tabs and splits (M3) build on [`Mux`].
 
 pub mod layout;
+pub mod proto;
+pub mod session;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -23,27 +25,62 @@ pub use odango_pty::{Pty, WinSize as PaneSize, integration};
 
 pub type PaneId = u32;
 
-/// Events sent from the I/O thread to the UI.
-#[derive(Debug, Clone, Copy)]
+/// Events sent from the I/O thread (or the session connection) to the UI.
+#[derive(Debug, Clone)]
 pub enum MuxEvent {
     /// New output was parsed; redraw when convenient.
     Wakeup(PaneId),
     /// The pane's child process exited.
     Exited(PaneId),
+    /// Session: panes appeared; call [`Mux::sync`].
+    PanesChanged,
+    /// Session: another client (or `odango cli`) changed the tabs.
+    Layout(Vec<u8>),
+    /// Session: the connection to the server is gone.
+    Disconnected,
 }
 
+/// What happened to a pane's terminal, as seen by a [`Tap`].
+pub enum Tapped<'a> {
+    Output(&'a [u8]),
+    Resized(u16, u16),
+}
+
+/// Called with every change to a pane's terminal while its lock is held, so
+/// a copy fed the same changes stays identical (the session server).
+pub type Tap = Arc<dyn Fn(PaneId, Tapped) + Send + Sync>;
+
 /// State shared between a pane and the I/O thread.
-struct Shared {
-    term: Mutex<Term>,
+pub(crate) struct Shared {
+    pub(crate) term: Mutex<Term>,
     /// A Wakeup was sent and the UI has not drawn since (coalesces wakeups).
-    wakeup_pending: AtomicBool,
+    pub(crate) wakeup_pending: AtomicBool,
+    tap: Option<Tap>,
+}
+
+impl Shared {
+    pub(crate) fn new(term: Term, tap: Option<Tap>) -> Arc<Self> {
+        Arc::new(Self {
+            term: Mutex::new(term),
+            wakeup_pending: AtomicBool::new(false),
+            tap,
+        })
+    }
+}
+
+enum Backend {
+    Local {
+        pty: Pty,
+        writer: File,
+    },
+    /// A pane of a session server; its terminal mirrors the server's.
+    Remote(Arc<session::Link>),
 }
 
 pub struct Pane {
     id: PaneId,
     shared: Arc<Shared>,
-    pty: Pty,
-    writer: File,
+    backend: Backend,
 }
 
 impl Pane {
@@ -59,28 +96,72 @@ impl Pane {
 
     /// Send input to the child.
     pub fn write(&self, bytes: &[u8]) {
-        let _ = odango_pty::write_all(&self.writer, bytes);
+        match &self.backend {
+            Backend::Local { writer, .. } => {
+                let _ = odango_pty::write_all(writer, bytes);
+            }
+            Backend::Remote(link) => link.send(&proto::Msg::Input {
+                pane: self.id,
+                bytes: bytes.to_vec(),
+            }),
+        }
     }
 
     /// The shell's working directory: what it reported (OSC 7), else what
     /// the kernel says about the shell process.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {
         let reported = self.lock_term().cwd().and_then(file_url_path);
-        reported.or_else(|| std::fs::read_link(format!("/proc/{}/cwd", self.pty.child_id())).ok())
+        reported.or_else(|| match &self.backend {
+            Backend::Local { pty, .. } => {
+                std::fs::read_link(format!("/proc/{}/cwd", pty.child_id())).ok()
+            }
+            Backend::Remote(link) => link
+                .query(self.id, proto::Query::Cwd)
+                .map(std::path::PathBuf::from),
+        })
     }
 
     /// The program running in the foreground, if it isn't the shell.
     pub fn foreground_job(&self) -> Option<String> {
-        self.pty.foreground_job()
+        match &self.backend {
+            Backend::Local { pty, .. } => pty.foreground_job(),
+            Backend::Remote(link) => link.query(self.id, proto::Query::ForegroundJob),
+        }
     }
 
     pub fn resize(&self, size: PaneSize) {
-        self.shared
-            .term
-            .lock()
-            .unwrap()
-            .resize(size.cols as usize, size.rows as usize);
-        let _ = self.pty.resize(size);
+        match &self.backend {
+            Backend::Local { pty, .. } => {
+                {
+                    let mut term = self.shared.term.lock().unwrap();
+                    let before = (term.cols(), term.rows());
+                    term.resize(size.cols as usize, size.rows as usize);
+                    if let Some(tap) = &self.shared.tap
+                        && before != (term.cols(), term.rows())
+                    {
+                        tap(
+                            self.id,
+                            Tapped::Resized(term.cols() as u16, term.rows() as u16),
+                        );
+                    }
+                }
+                let _ = pty.resize(size);
+            }
+            // The server resizes its terminal and the copy follows, in
+            // order with the output (`Msg::Resized`).
+            Backend::Remote(link) => {
+                let same = {
+                    let t = self.shared.term.lock().unwrap();
+                    (t.cols(), t.rows()) == (size.cols as usize, size.rows as usize)
+                };
+                if !same {
+                    link.send(&proto::Msg::Resize {
+                        pane: self.id,
+                        size: [size.cols, size.rows, size.cell_width, size.cell_height],
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -113,10 +194,19 @@ enum Command {
     Shutdown,
 }
 
-/// Owns all panes and the I/O thread.
+/// Owns all panes, and either the I/O thread (local panes) or the
+/// connection to a session server (remote panes).
 pub struct Mux {
     panes: HashMap<PaneId, Pane>,
     next_id: PaneId,
+    io: Option<Io>,
+    remote: Option<Arc<session::Link>>,
+    tap: Option<Tap>,
+    /// Last layout sent to the server.
+    sent_layout: Vec<u8>,
+}
+
+struct Io {
     commands: Arc<Mutex<Vec<Command>>>,
     wake: Arc<OwnedFd>,
     thread: Option<JoinHandle<()>>,
@@ -130,6 +220,14 @@ const READ_BUFFER: usize = 1 << 16;
 
 impl Mux {
     pub fn new(notify: impl Fn(MuxEvent) + Send + 'static) -> io::Result<Self> {
+        Self::with_tap(notify, None)
+    }
+
+    /// A mux whose panes report every change to `tap` (session server).
+    pub fn with_tap(
+        notify: impl Fn(MuxEvent) + Send + 'static,
+        tap: Option<Tap>,
+    ) -> io::Result<Self> {
         let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
         let wake = Arc::new(rustix::event::eventfd(
             0,
@@ -156,10 +254,72 @@ impl Mux {
         Ok(Self {
             panes: HashMap::new(),
             next_id: 1,
-            commands,
-            wake,
-            thread: Some(thread),
+            io: Some(Io {
+                commands,
+                wake,
+                thread: Some(thread),
+            }),
+            remote: None,
+            tap,
+            sent_layout: Vec::new(),
         })
+    }
+
+    /// A mux for the panes of a session server, over `link`.
+    pub(crate) fn remote(link: Arc<session::Link>) -> Self {
+        let mut mux = Self {
+            panes: HashMap::new(),
+            next_id: 1,
+            io: None,
+            remote: Some(link),
+            tap: None,
+            sent_layout: Vec::new(),
+        };
+        mux.sync();
+        mux
+    }
+
+    /// Whether the panes live in a session server.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Session: pick up panes the server announced ([`MuxEvent::PanesChanged`]).
+    pub fn sync(&mut self) {
+        let Some(link) = &self.remote else { return };
+        for (id, shared) in link.panes() {
+            self.panes.entry(id).or_insert_with(|| Pane {
+                id,
+                shared,
+                backend: Backend::Remote(link.clone()),
+            });
+        }
+    }
+
+    /// Session: tell the server about the tabs (only when they changed).
+    pub fn set_layout(&mut self, layout: Vec<u8>) {
+        if let Some(link) = &self.remote
+            && layout != self.sent_layout
+        {
+            link.send(&proto::Msg::SetLayout {
+                layout: layout.clone(),
+            });
+            self.sent_layout = layout;
+        }
+    }
+
+    /// Session: a layout came from the server; don't send it back.
+    pub fn layout_received(&mut self, layout: Vec<u8>) {
+        self.sent_layout = layout;
+    }
+
+    /// Session: the window's default colors, for the panes' color queries.
+    pub fn set_default_colors(&self, colors: &[[u8; 3]]) {
+        if let Some(link) = &self.remote {
+            link.send(&proto::Msg::SetColors {
+                rgb: colors.concat(),
+            });
+        }
     }
 
     pub fn spawn_pane(
@@ -168,19 +328,46 @@ impl Mux {
         size: PaneSize,
         cwd: Option<&std::path::Path>,
     ) -> io::Result<PaneId> {
-        let pty = Pty::spawn_in(program, size, cwd)?;
+        self.spawn_pane_env(program, size, cwd, &[])
+    }
+
+    /// Like [`Mux::spawn_pane`], with extra environment variables (local
+    /// panes only; a session server sets its own).
+    pub fn spawn_pane_env(
+        &mut self,
+        program: Option<&std::ffi::OsStr>,
+        size: PaneSize,
+        cwd: Option<&std::path::Path>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> io::Result<PaneId> {
+        if let Some(link) = &self.remote {
+            let id = link.spawn(size, cwd)?;
+            self.sync();
+            return Ok(id);
+        }
+        let pty = Pty::spawn_env(program, size, cwd, env)?;
         self.add_pane(pty, size)
+    }
+
+    /// The id the next local pane will get.
+    pub fn next_pane_id(&self) -> PaneId {
+        self.next_id
     }
 
     /// Adopt an already spawned PTY (e.g. one started at process start, before
     /// the window existed). It is resized to `size`.
     pub fn add_pane(&mut self, pty: Pty, size: PaneSize) -> io::Result<PaneId> {
+        if self.remote.is_some() {
+            return Err(io::Error::other(
+                "a session's panes are spawned by its server",
+            ));
+        }
         pty.set_nonblocking()?;
         pty.resize(size)?;
-        let shared = Arc::new(Shared {
-            term: Mutex::new(Term::new(size.cols as usize, size.rows as usize)),
-            wakeup_pending: AtomicBool::new(false),
-        });
+        let shared = Shared::new(
+            Term::new(size.cols as usize, size.rows as usize),
+            self.tap.clone(),
+        );
         let id = self.next_id;
         self.next_id += 1;
         self.send(Command::Add {
@@ -195,8 +382,7 @@ impl Mux {
             Pane {
                 id,
                 shared,
-                pty,
-                writer,
+                backend: Backend::Local { pty, writer },
             },
         );
         Ok(id)
@@ -211,9 +397,16 @@ impl Mux {
         self.panes.keys().copied()
     }
 
+    /// Close a pane (its process gets SIGHUP).
     pub fn remove_pane(&mut self, id: PaneId) {
         if self.panes.remove(&id).is_some() {
-            self.send(Command::Remove(id));
+            match &self.remote {
+                Some(link) => {
+                    link.forget(id);
+                    link.send(&proto::Msg::Kill { pane: id });
+                }
+                None => self.send(Command::Remove(id)),
+            }
         }
     }
 
@@ -222,16 +415,21 @@ impl Mux {
     }
 
     fn send(&self, cmd: Command) {
-        self.commands.lock().unwrap().push(cmd);
-        let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
+        if let Some(io) = &self.io {
+            io.commands.lock().unwrap().push(cmd);
+            let _ = rustix::io::write(&*io.wake, &1u64.to_ne_bytes());
+        }
     }
 }
 
 impl Drop for Mux {
     fn drop(&mut self) {
         self.send(Command::Shutdown);
-        if let Some(t) = self.thread.take() {
+        if let Some(t) = self.io.as_mut().and_then(|io| io.thread.take()) {
             let _ = t.join();
+        }
+        if let Some(link) = &self.remote {
+            link.close();
         }
     }
 }
@@ -342,6 +540,9 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
             let responses = {
                 let mut term = pane.shared.term.lock().unwrap();
                 term.advance(&buf[..n]);
+                if let Some(tap) = &pane.shared.tap {
+                    tap(id, Tapped::Output(&buf[..n]));
+                }
                 term.take_responses()
             };
             if !responses.is_empty() {
@@ -394,9 +595,10 @@ mod tests {
         }
         let mut exited = Vec::new();
         while exited.len() < ids.len() {
-            match rx.recv_timeout(Duration::from_secs(10)).expect("timed out") {
-                MuxEvent::Exited(id) => exited.push(id),
-                MuxEvent::Wakeup(_) => {}
+            if let MuxEvent::Exited(id) =
+                rx.recv_timeout(Duration::from_secs(10)).expect("timed out")
+            {
+                exited.push(id);
             }
         }
         for (i, &id) in ids.iter().enumerate() {

@@ -271,6 +271,91 @@ impl Node {
 
 pub type TabId = u32;
 
+impl Node {
+    fn encode(&self, out: &mut String) {
+        match self {
+            Node::Pane(id) => out.push_str(&format!(" p{id}")),
+            Node::Split {
+                split,
+                ratio,
+                first,
+                second,
+            } => {
+                let c = match split {
+                    Split::Columns => 'c',
+                    Split::Rows => 'r',
+                };
+                out.push_str(&format!(" {c}{ratio}"));
+                first.encode(out);
+                second.encode(out);
+            }
+        }
+    }
+
+    fn decode<'a>(tokens: &mut impl Iterator<Item = &'a str>, depth: usize) -> Option<Node> {
+        if depth > 64 {
+            return None;
+        }
+        let t = tokens.next()?;
+        let (kind, rest) = t.split_at(1);
+        Some(match kind {
+            "p" => Node::Pane(rest.parse().ok()?),
+            "c" | "r" => Node::Split {
+                split: if kind == "c" {
+                    Split::Columns
+                } else {
+                    Split::Rows
+                },
+                ratio: rest
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|r| (0.0..=1.0).contains(r))?,
+                first: Box::new(Node::decode(tokens, depth + 1)?),
+                second: Box::new(Node::decode(tokens, depth + 1)?),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// Tabs (and which one is active) as text, for the session server: one
+/// line per tab, `id active zoomed tree`, the tree in prefix order
+/// (`c0.5 p1 r0.5 p2 p3` = pane 1 left of 2 over 3).
+pub fn encode(tabs: &[Tab], active: usize) -> Vec<u8> {
+    let mut out = format!("active {active}\n");
+    for t in tabs {
+        out.push_str(&format!("{} {} {}", t.id, t.active, t.zoomed as u8));
+        t.root.encode(&mut out);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// The inverse of [`encode`]; `None` for malformed input.
+pub fn decode(bytes: &[u8]) -> Option<(Vec<Tab>, usize)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let active = lines.next()?.strip_prefix("active ")?.parse().ok()?;
+    let mut tabs = Vec::new();
+    for line in lines {
+        let mut tokens = line.split_ascii_whitespace();
+        let id = tokens.next()?.parse().ok()?;
+        let active_pane = tokens.next()?.parse().ok()?;
+        let zoomed = tokens.next()? == "1";
+        let root = Node::decode(&mut tokens, 0)?;
+        if tokens.next().is_some() || !root.contains(active_pane) {
+            return None;
+        }
+        tabs.push(Tab {
+            id,
+            root,
+            active: active_pane,
+            zoomed,
+        });
+    }
+    Some((tabs, active))
+}
+
 /// One tab: a tree of panes, one of them active.
 #[derive(Debug)]
 pub struct Tab {
@@ -584,5 +669,24 @@ mod tests {
         t.drag_divider(0, 30.5, 10.0, AREA, 1.0);
         let (panes, _) = t.layout(AREA, 1.0);
         assert_eq!(panes[0].1.w, 30.0);
+    }
+
+    #[test]
+    fn layouts_encode_as_text() {
+        let mut t = Tab::new(4, 1);
+        t.split(Split::Columns, 2);
+        t.split(Split::Rows, 3);
+        t.toggle_zoom();
+        let tabs = vec![t, Tab::new(5, 9)];
+        let bytes = encode(&tabs, 1);
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            "active 1\n4 3 1 c0.5 p1 r0.5 p2 p3\n5 9 0 p9\n"
+        );
+        let (back, active) = decode(&bytes).unwrap();
+        assert_eq!(active, 1);
+        assert_eq!(encode(&back, active), bytes);
+        assert!(decode(b"active 0\n1 7 0 p1\n").is_none()); // active pane not in tab
+        assert!(decode(b"active 0\n1 1 0 c0.5 p1\n").is_none());
     }
 }

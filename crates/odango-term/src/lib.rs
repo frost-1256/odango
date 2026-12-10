@@ -10,6 +10,7 @@ mod osc;
 pub mod parser;
 mod selection;
 mod shell;
+mod snapshot;
 mod term;
 mod text;
 pub mod workload;

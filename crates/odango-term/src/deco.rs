@@ -62,6 +62,59 @@ impl Default for Decos {
 }
 
 impl Decos {
+    pub(crate) fn save(&self, w: &mut crate::snapshot::W) {
+        w.usize(self.table.len());
+        for d in &self.table {
+            w.color(d.ul);
+            w.u32(d.link);
+        }
+        w.usize(self.links.len());
+        for l in &self.links {
+            w.str(&l.uri);
+            w.opt_str(l.id.as_deref());
+        }
+        w.usize(self.max_entries);
+        w.usize(self.max_links);
+    }
+
+    /// The lookup maps are rebuilt from the tables.
+    pub(crate) fn load(r: &mut crate::snapshot::R) -> Option<Self> {
+        let n = r.len(5)?;
+        let mut table = Vec::with_capacity(n);
+        for _ in 0..n {
+            table.push(Deco {
+                ul: r.color()?,
+                link: r.u32()?,
+            });
+        }
+        let n = r.len(9)?;
+        let mut links = Vec::with_capacity(n);
+        for _ in 0..n {
+            links.push(Hyperlink {
+                uri: r.string()?,
+                id: r.opt_string()?,
+            });
+        }
+        let ids = table
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (*d, (i + FIRST_ENTRY) as u16))
+            .collect();
+        let link_ids = links
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.clone(), i as u32 + 1))
+            .collect();
+        Some(Self {
+            table,
+            ids,
+            links,
+            link_ids,
+            max_entries: r.usize()?,
+            max_links: r.usize()?,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn with_limits(max_entries: usize, max_links: usize) -> Self {
         Self {

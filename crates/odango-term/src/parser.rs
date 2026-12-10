@@ -142,6 +142,92 @@ pub struct Parser {
     utf8_len: u8,
 }
 
+impl Parser {
+    pub(crate) fn save(&self, w: &mut crate::snapshot::W) {
+        w.u8(self.state as u8);
+        for v in self.params.values {
+            w.u16(v);
+        }
+        w.bytes(&self.params.group_len);
+        w.usize(self.params.len);
+        w.usize(self.params.current);
+        w.u16(self.param);
+        w.bytes(&self.intermediates);
+        w.usize(self.intermediate_len);
+        w.bool(self.ignoring);
+        w.bytes(&self.osc);
+        for b in self.osc_bounds {
+            w.usize(b);
+        }
+        w.usize(self.osc_params);
+        w.bytes(&self.utf8);
+        w.u8(self.utf8_len);
+    }
+
+    pub(crate) fn load(r: &mut crate::snapshot::R) -> Option<Self> {
+        use State::*;
+        let tag = r.u8()?;
+        let state = [
+            Ground,
+            Escape,
+            EscapeIntermediate,
+            CsiEntry,
+            CsiParam,
+            CsiIntermediate,
+            CsiIgnore,
+            OscString,
+            IgnoredString,
+        ]
+        .into_iter()
+        .find(|s| *s as u8 == tag)?;
+        let mut params = Params::default();
+        for v in &mut params.values {
+            *v = r.u16()?;
+        }
+        params.group_len = r.bytes()?.try_into().ok()?;
+        params.len = r.usize()?;
+        params.current = r.usize()?;
+        if params.len > MAX_PARAMS || params.current > params.len {
+            return None;
+        }
+        let param = r.u16()?;
+        let intermediates = r.bytes()?.try_into().ok()?;
+        let intermediate_len = r.usize()?;
+        let ignoring = r.bool()?;
+        let osc = r.bytes()?.to_vec();
+        let mut osc_bounds = [0; MAX_OSC_PARAMS];
+        for b in &mut osc_bounds {
+            *b = r.usize()?;
+        }
+        let osc_params = r.usize()?;
+        let utf8 = r.bytes()?.try_into().ok()?;
+        let utf8_len = r.u8()?;
+        if intermediate_len > MAX_INTERMEDIATES
+            || osc_params >= MAX_OSC_PARAMS
+            || utf8_len > 4
+            // Only the bounds of the OSC being read count (the others are
+            // stale), and they must split it in order.
+            || !osc_bounds[..osc_params].is_sorted()
+            || osc_bounds[..osc_params].iter().any(|&b| b > osc.len())
+        {
+            return None;
+        }
+        Some(Self {
+            state,
+            params,
+            param,
+            intermediates,
+            intermediate_len,
+            ignoring,
+            osc,
+            osc_bounds,
+            osc_params,
+            utf8,
+            utf8_len,
+        })
+    }
+}
+
 impl Default for Parser {
     fn default() -> Self {
         Self::new()

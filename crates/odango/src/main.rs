@@ -2,6 +2,7 @@
 
 mod anim;
 mod blur;
+mod cli;
 mod clipboard;
 mod clipboard_x11;
 mod copymode;
@@ -10,6 +11,7 @@ mod input;
 mod palette;
 mod quick;
 mod search;
+mod tui;
 
 use std::error::Error;
 use std::num::NonZeroU32;
@@ -72,7 +74,7 @@ fn running_message(what: &str, jobs: &[String]) -> String {
     format!("Close {what}? {names} still running.")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     Mux(MuxEvent),
     /// The config file changed on disk.
@@ -102,6 +104,8 @@ struct App {
     /// The theme shown while one is previewed in the command palette, and
     /// the colors to go back to.
     theme_preview: Option<(String, Box<SavedColors>)>,
+    /// `-s NAME`: the panes live in session server NAME.
+    session: Option<String>,
 }
 
 /// A palette and the dark / light pair it may come from.
@@ -152,6 +156,9 @@ struct Gfx {
     animations: bool,
     /// The next [`Gfx::relayout`] animates the panes to their new places.
     animate_layout: bool,
+    /// The next `relayout` leaves the terminals' sizes alone (session: the
+    /// tabs changed in another client).
+    keep_sizes: bool,
     first_frame: bool,
     /// Pane areas in the active tab (from [`Gfx::relayout`]).
     visible: Vec<(PaneId, Rect)>,
@@ -297,22 +304,41 @@ impl App {
         self.trace("font ready");
 
         let proxy = self.proxy.clone();
-        let mut mux = Mux::new(move |ev| {
+        let notify = move |ev| {
             let _ = proxy.send_event(UserEvent::Mux(ev));
-        })?;
-        let pane_size = grid_size(size, &fonts, padding);
-        let pane_id = match self.early_pty.take() {
-            Some(pty) => mux.add_pane(pty?, pane_size)?,
-            None => mux.spawn_pane(
-                self.config.shell.as_deref().map(std::ffi::OsStr::new),
-                pane_size,
-                None,
-            )?,
         };
-        if let Some(pane) = mux.pane(pane_id) {
-            pane.lock_term()
-                .set_default_colors(term_colors(&self.config));
+        let pane_size = grid_size(size, &fonts, padding);
+        let (mut mux, mut tabs, mut active_tab) = match &self.session {
+            Some(name) => {
+                odango_mux::session::ensure_server(name, &std::env::current_exe()?)?;
+                let attached =
+                    odango_mux::session::connect(name, odango_mux::proto::ClientKind::Gui, notify)?;
+                let mux = attached.mux;
+                mux.set_default_colors(&term_colors(&self.config));
+                let (tabs, active) = odango_mux::session::tabs_for(&mux, &attached.layout, true);
+                (mux, tabs, active)
+            }
+            None => (Mux::new(notify)?, Vec::new(), 0),
+        };
+        if tabs.is_empty() {
+            let pane_id = match self.early_pty.take() {
+                Some(pty) => mux.add_pane(pty?, pane_size)?,
+                None => mux.spawn_pane(
+                    self.config.shell.as_deref().map(std::ffi::OsStr::new),
+                    pane_size,
+                    None,
+                )?,
+            };
+            tabs.push(Tab::new(1, pane_id));
         }
+        active_tab = active_tab.min(tabs.len() - 1);
+        for id in mux.pane_ids().collect::<Vec<_>>() {
+            if let Some(pane) = mux.pane(id) {
+                pane.lock_term()
+                    .set_default_colors(term_colors(&self.config));
+            }
+        }
+        let next_tab_id = tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         self.trace("shell spawned");
 
         self.trace("waiting for GL");
@@ -358,9 +384,9 @@ impl App {
             window,
             fonts,
             mux,
-            tabs: vec![Tab::new(1, pane_id)],
-            active_tab: 0,
-            next_tab_id: 2,
+            tabs,
+            active_tab,
+            next_tab_id,
             clipboard,
             modifiers: ModifiersState::empty(),
             focused: true,
@@ -378,6 +404,7 @@ impl App {
             anim: anim::Animator::default(),
             animations: self.config.animation,
             animate_layout: false,
+            keep_sizes: false,
             first_frame: true,
             visible: Vec::new(),
             gaps: Vec::new(),
@@ -679,6 +706,15 @@ impl Gfx {
         self.anim.retain(|id| mux.pane(id).is_some());
         self.visible = panes;
         self.gaps = gaps;
+        if !std::mem::take(&mut self.keep_sizes) {
+            self.size_panes();
+        }
+    }
+
+    /// Size the shown panes' terminals to their areas. In a session, the
+    /// client in use decides: this runs when this window lays out, gets
+    /// focus or input, not when another client changes the tabs.
+    fn size_panes(&self) {
         for &(id, area) in &self.visible {
             if let Some(pane) = self.mux.pane(id) {
                 pane.resize(grid_in(area, &self.fonts));
@@ -687,6 +723,10 @@ impl Gfx {
     }
 
     fn redraw(&mut self, config: &Config, started: Instant, trace: bool) {
+        if self.mux.is_remote() {
+            self.mux
+                .set_layout(odango_mux::layout::encode(&self.tabs, self.active_tab));
+        }
         // Synchronized output: keep showing the last frame until the
         // application finishes its update (or takes too long).
         {
@@ -1261,6 +1301,7 @@ impl Gfx {
         }
         if new.palette != old.palette {
             let colors = term_colors(new);
+            self.mux.set_default_colors(&colors);
             for id in self.mux.pane_ids().collect::<Vec<_>>() {
                 if let Some(pane) = self.mux.pane(id) {
                     pane.lock_term().set_default_colors(colors);
@@ -1281,6 +1322,9 @@ impl Gfx {
     }
 
     fn write_input(&mut self, bytes: &[u8]) {
+        if self.mux.is_remote() {
+            self.size_panes();
+        }
         if let Some(pane) = self.active() {
             pane.write(bytes);
             pane.lock_term().scroll_to_bottom();
@@ -1383,7 +1427,8 @@ impl Gfx {
 
     /// The window's close button: asks first if programs are running.
     fn close_window(&mut self, config: &Config) {
-        let jobs: Vec<String> = if config.confirm_close {
+        // In a session, closing the window detaches: nothing stops.
+        let jobs: Vec<String> = if config.confirm_close && !self.mux.is_remote() {
             self.tabs
                 .iter()
                 .flat_map(|tab| tab.panes())
@@ -2368,6 +2413,29 @@ impl Gfx {
             .request_user_attention(Some(UserAttentionType::Informational));
     }
 
+    /// Session: another client changed the tabs.
+    fn take_layout(&mut self, layout: Vec<u8>) {
+        self.mux.layout_received(layout.clone());
+        self.mux.sync();
+        let (tabs, active) = odango_mux::session::tabs_for(&self.mux, &layout, false);
+        if tabs.is_empty() {
+            return;
+        }
+        let old = self.active_id();
+        self.active_tab = active.min(tabs.len() - 1);
+        self.next_tab_id = self
+            .next_tab_id
+            .max(tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1);
+        self.tabs = tabs;
+        let new = self.active_id();
+        if old != new {
+            self.pane_focus_changed(old, new);
+        }
+        self.keep_sizes = true;
+        self.relayout();
+        self.window.request_redraw();
+    }
+
     fn pane_exited(&mut self, id: PaneId) -> bool {
         if self.quick.as_ref().is_some_and(|q| q.pane == id) {
             self.quick = None;
@@ -2438,6 +2506,12 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                 }
             }
+            UserEvent::Mux(MuxEvent::PanesChanged) => gfx.mux.sync(),
+            UserEvent::Mux(MuxEvent::Layout(layout)) => gfx.take_layout(layout),
+            UserEvent::Mux(MuxEvent::Disconnected) => {
+                eprintln!("odango: lost the connection to the session server");
+                event_loop.exit();
+            }
             UserEvent::ConfigChanged => match Config::reload() {
                 Ok((mut config, warnings)) => {
                     for w in warnings {
@@ -2487,6 +2561,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 gfx.focused = focused;
+                if focused {
+                    gfx.size_panes();
+                }
                 if let Some(pane) = gfx.active()
                     && pane.lock_term().modes().focus_events
                 {
@@ -2622,6 +2699,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         odango_term::workload::run();
         return Ok(());
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = cli::run(&args) {
+        if let Err(e) = result {
+            eprintln!("odango: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let session = match args.iter().position(|a| a == "-s" || a == "--session") {
+        Some(i) => {
+            let name = args.get(i + 1).ok_or("-s: no session name")?;
+            if !odango_mux::session::valid_name(name) {
+                return Err(format!("bad session name `{name}`").into());
+            }
+            Some(name.clone())
+        }
+        None => None,
+    };
 
     let trace = std::env::var_os("ODANGO_TRACE_STARTUP").is_some();
     let trace_at = |phase: &str| {
@@ -2674,15 +2769,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The size is a guess; the pane is resized as soon as the window exists.
     enable_shell_integration(&config);
     trace_at("shell integration");
-    let early_pty = Some(odango_mux::Pty::spawn(
-        config.shell.as_deref().map(std::ffi::OsStr::new),
-        PaneSize {
-            cols: 80,
-            rows: 24,
-            cell_width: 8,
-            cell_height: 16,
-        },
-    ));
+    let early_pty = session.is_none().then(|| {
+        odango_mux::Pty::spawn(
+            config.shell.as_deref().map(std::ffi::OsStr::new),
+            PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        )
+    });
     trace_at("shell forked");
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
@@ -2699,6 +2796,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         system_dark,
         watching_appearance: false,
         theme_preview: None,
+        session,
     };
     // `exiting` tears the window down while the display connection is alive.
     event_loop.run_app(&mut app)?;

@@ -9,7 +9,7 @@ pub enum Color {
 
 /// Cell attribute flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Flags(u16);
+pub struct Flags(pub(crate) u16);
 
 impl Flags {
     pub const BOLD: Self = Self(1 << 0);

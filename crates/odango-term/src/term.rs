@@ -194,7 +194,274 @@ pub(crate) struct State {
     cwd: Option<String>,
 }
 
+fn save_cursor(w: &mut crate::snapshot::W, c: &Cursor) {
+    w.usize(c.x);
+    w.usize(c.y);
+    w.cell(&c.pen);
+    w.bool(c.wrap_pending);
+    w.bool(c.charsets[0]);
+    w.bool(c.charsets[1]);
+    w.bool(c.shift_out);
+    w.bool(c.origin);
+    w.u32(c.link);
+}
+
+fn load_cursor(r: &mut crate::snapshot::R) -> Option<Cursor> {
+    Some(Cursor {
+        x: r.usize()?,
+        y: r.usize()?,
+        pen: r.cell()?,
+        wrap_pending: r.bool()?,
+        charsets: [r.bool()?, r.bool()?],
+        shift_out: r.bool()?,
+        origin: r.bool()?,
+        link: r.u32()?,
+    })
+}
+
+fn save_modes(w: &mut crate::snapshot::W, m: &Modes) {
+    for b in [
+        m.cursor_visible,
+        m.app_cursor,
+        m.app_keypad,
+        m.autowrap,
+        m.insert,
+        m.bracketed_paste,
+        m.alt_screen,
+        m.focus_events,
+        m.synchronized,
+        m.cursor_blink,
+        m.grapheme_clusters,
+    ] {
+        w.bool(b);
+    }
+    w.u8(match m.mouse {
+        MouseMode::Off => 0,
+        MouseMode::X10 => 1,
+        MouseMode::Click => 2,
+        MouseMode::Drag => 3,
+        MouseMode::Motion => 4,
+    });
+    w.u8(match m.mouse_encoding {
+        MouseEncoding::X10 => 0,
+        MouseEncoding::Utf8 => 1,
+        MouseEncoding::Sgr => 2,
+        MouseEncoding::Urxvt => 3,
+    });
+    w.u8(match m.cursor_shape {
+        CursorShape::Block => 0,
+        CursorShape::Underline => 1,
+        CursorShape::Bar => 2,
+    });
+    w.u8(m.kitty_keyboard);
+}
+
+fn load_modes(r: &mut crate::snapshot::R) -> Option<Modes> {
+    let mut b = [false; 11];
+    for v in &mut b {
+        *v = r.bool()?;
+    }
+    Some(Modes {
+        cursor_visible: b[0],
+        app_cursor: b[1],
+        app_keypad: b[2],
+        autowrap: b[3],
+        insert: b[4],
+        bracketed_paste: b[5],
+        alt_screen: b[6],
+        focus_events: b[7],
+        synchronized: b[8],
+        cursor_blink: b[9],
+        grapheme_clusters: b[10],
+        mouse: match r.u8()? {
+            0 => MouseMode::Off,
+            1 => MouseMode::X10,
+            2 => MouseMode::Click,
+            3 => MouseMode::Drag,
+            4 => MouseMode::Motion,
+            _ => return None,
+        },
+        mouse_encoding: match r.u8()? {
+            0 => MouseEncoding::X10,
+            1 => MouseEncoding::Utf8,
+            2 => MouseEncoding::Sgr,
+            3 => MouseEncoding::Urxvt,
+            _ => return None,
+        },
+        cursor_shape: match r.u8()? {
+            0 => CursorShape::Block,
+            1 => CursorShape::Underline,
+            2 => CursorShape::Bar,
+            _ => return None,
+        },
+        kitty_keyboard: r.u8()?,
+    })
+}
+
+impl State {
+    pub(crate) fn save(&self, w: &mut crate::snapshot::W) {
+        w.usize(self.cols);
+        w.usize(self.rows);
+        w.grid(&self.grid);
+        w.bool(self.saved_primary.is_some());
+        if let Some((g, c)) = &self.saved_primary {
+            w.grid(g);
+            save_cursor(w, c);
+        }
+        save_cursor(w, &self.cursor);
+        w.bool(self.saved_cursor.is_some());
+        if let Some(c) = &self.saved_cursor {
+            save_cursor(w, c);
+        }
+        save_modes(w, &self.modes);
+        w.usize(self.scroll_top);
+        w.usize(self.scroll_bottom);
+        w.usize(self.tabs.len());
+        for &t in &self.tabs {
+            w.bool(t);
+        }
+        w.opt_str(self.title.as_deref());
+        w.usize(self.clusters.len());
+        for c in &self.clusters {
+            w.str(c);
+        }
+        for stack in &self.kitty_stacks {
+            w.bytes(stack);
+        }
+        w.bool(self.zwj_at.is_some());
+        if let Some((x, y)) = self.zwj_at {
+            w.usize(x);
+            w.usize(y);
+        }
+        self.decos.save(w);
+        w.u64(self.scrolled);
+        for c in self.color_overrides.iter() {
+            w.bool(c.is_some());
+            if let Some(rgb) = c {
+                w.0.extend_from_slice(rgb);
+            }
+        }
+        for rgb in self.default_colors.iter() {
+            w.0.extend_from_slice(rgb);
+        }
+        w.opt_str(self.cwd.as_deref());
+    }
+
+    pub(crate) fn load(r: &mut crate::snapshot::R) -> Option<Self> {
+        let cols = r.usize()?;
+        let rows = r.usize()?;
+        let grid = r.grid()?;
+        let saved_primary = if r.bool()? {
+            Some((r.grid()?, load_cursor(r)?))
+        } else {
+            None
+        };
+        let cursor = load_cursor(r)?;
+        let saved_cursor = if r.bool()? {
+            Some(load_cursor(r)?)
+        } else {
+            None
+        };
+        let modes = load_modes(r)?;
+        let scroll_top = r.usize()?;
+        let scroll_bottom = r.usize()?;
+        let n = r.len(1)?;
+        let mut tabs = Vec::with_capacity(n);
+        for _ in 0..n {
+            tabs.push(r.bool()?);
+        }
+        let title = r.opt_string()?;
+        let n = r.len(8)?;
+        let mut clusters = Vec::with_capacity(n);
+        for _ in 0..n {
+            clusters.push(r.string()?);
+        }
+        let cluster_ids = clusters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.clone(), i as u32))
+            .collect();
+        let kitty_stacks = [r.bytes()?.to_vec(), r.bytes()?.to_vec()];
+        let zwj_at = if r.bool()? {
+            Some((r.usize()?, r.usize()?))
+        } else {
+            None
+        };
+        let decos = Decos::load(r)?;
+        let scrolled = r.u64()?;
+        let mut color_overrides = Box::new([None; COLOR_COUNT]);
+        for c in color_overrides.iter_mut() {
+            if r.bool()? {
+                *c = Some([r.u8()?, r.u8()?, r.u8()?]);
+            }
+        }
+        let mut default_colors = Box::new([[0u8; 3]; COLOR_COUNT]);
+        for c in default_colors.iter_mut() {
+            *c = [r.u8()?, r.u8()?, r.u8()?];
+        }
+        let cwd = r.opt_string()?;
+        // The rest of the code relies on these shapes.
+        let shape_ok = |g: &Grid| g.cols == cols && g.rows.len() == rows;
+        let fits = |c: &Cursor| c.x < cols.max(1) && c.y < rows;
+        if cols == 0
+            || rows == 0
+            || !shape_ok(&grid)
+            || saved_primary
+                .as_ref()
+                .is_some_and(|(g, c)| !shape_ok(g) || !fits(c))
+            || !fits(&cursor)
+            || saved_cursor.as_ref().is_some_and(|c| !fits(c))
+            || scroll_top > scroll_bottom
+            || scroll_bottom >= rows
+            || tabs.len() != cols
+            || grid.rows.iter().any(|row| row.cells.len() != cols)
+        {
+            return None;
+        }
+        Some(State {
+            cols,
+            rows,
+            grid,
+            saved_primary,
+            cursor,
+            saved_cursor,
+            modes,
+            scroll_top,
+            scroll_bottom,
+            tabs,
+            title,
+            title_changed: false,
+            responses: Vec::new(),
+            display_offset: 0,
+            dirty: true,
+            selection: None,
+            clusters,
+            cluster_ids,
+            kitty_stacks,
+            zwj_at,
+            decos,
+            notifications: Vec::new(),
+            command_started: None,
+            finished: Vec::new(),
+            scrolled,
+            color_overrides,
+            default_colors,
+            clipboard: Vec::new(),
+            bell: false,
+            cwd,
+        })
+    }
+}
+
 impl Term {
+    pub(crate) fn from_parts(parser: Parser, state: State) -> Self {
+        Self { parser, state }
+    }
+
+    pub(crate) fn parser_ref(&self) -> &Parser {
+        &self.parser
+    }
+
     pub fn new(cols: usize, rows: usize) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
