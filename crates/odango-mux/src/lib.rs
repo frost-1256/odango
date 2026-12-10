@@ -43,7 +43,8 @@ pub enum MuxEvent {
 /// What happened to a pane's terminal, as seen by a [`Tap`].
 pub enum Tapped<'a> {
     Output(&'a [u8]),
-    Resized(u16, u16),
+    /// Columns, rows, and the cell size in pixels.
+    Resized(u16, u16, [u16; 2]),
 }
 
 /// Called with every change to a pane's terminal while its lock is held, so
@@ -134,14 +135,20 @@ impl Pane {
             Backend::Local { pty, .. } => {
                 {
                     let mut term = self.shared.term.lock().unwrap();
-                    let before = (term.cols(), term.rows());
+                    let before = (term.cols(), term.rows(), term.cell_size());
                     term.resize(size.cols as usize, size.rows as usize);
+                    term.set_cell_size(size.cell_width as u32, size.cell_height as u32);
+                    let (cw, ch) = term.cell_size();
                     if let Some(tap) = &self.shared.tap
-                        && before != (term.cols(), term.rows())
+                        && before != (term.cols(), term.rows(), (cw, ch))
                     {
                         tap(
                             self.id,
-                            Tapped::Resized(term.cols() as u16, term.rows() as u16),
+                            Tapped::Resized(
+                                term.cols() as u16,
+                                term.rows() as u16,
+                                [cw as u16, ch as u16],
+                            ),
                         );
                     }
                 }
@@ -153,6 +160,8 @@ impl Pane {
                 let same = {
                     let t = self.shared.term.lock().unwrap();
                     (t.cols(), t.rows()) == (size.cols as usize, size.rows as usize)
+                        && (size.cell_width == 0
+                            || t.cell_size() == (size.cell_width as u32, size.cell_height as u32))
                 };
                 if !same {
                     link.send(&proto::Msg::Resize {
@@ -364,10 +373,9 @@ impl Mux {
         }
         pty.set_nonblocking()?;
         pty.resize(size)?;
-        let shared = Shared::new(
-            Term::new(size.cols as usize, size.rows as usize),
-            self.tap.clone(),
-        );
+        let mut term = Term::new(size.cols as usize, size.rows as usize);
+        term.set_cell_size(size.cell_width as u32, size.cell_height as u32);
+        let shared = Shared::new(term, self.tap.clone());
         let id = self.next_id;
         self.next_id += 1;
         self.send(Command::Add {

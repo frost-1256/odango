@@ -97,6 +97,8 @@ pub enum Msg {
         pane: PaneId,
         cols: u16,
         rows: u16,
+        /// Cell size in pixels (image placement).
+        cell: [u16; 2],
     },
     Exited {
         pane: PaneId,
@@ -249,11 +251,18 @@ impl Msg {
                 w.u32(*pane);
                 w.bytes(bytes);
             }
-            Msg::Resized { pane, cols, rows } => {
+            Msg::Resized {
+                pane,
+                cols,
+                rows,
+                cell,
+            } => {
                 w.u8(68);
                 w.u32(*pane);
                 w.u16(*cols);
                 w.u16(*rows);
+                w.u16(cell[0]);
+                w.u16(cell[1]);
             }
             Msg::Exited { pane } => {
                 w.u8(69);
@@ -339,6 +348,7 @@ impl Msg {
                 pane: r.u32()?,
                 cols: r.u16()?,
                 rows: r.u16()?,
+                cell: [r.u16()?, r.u16()?],
             },
             69 => Msg::Exited { pane: r.u32()? },
             70 => Msg::Ready,
@@ -436,6 +446,7 @@ mod tests {
                 pane: 1,
                 cols: 80,
                 rows: 24,
+                cell: [9, 18],
             },
             Msg::Exited { pane: 1 },
             Msg::Ready,

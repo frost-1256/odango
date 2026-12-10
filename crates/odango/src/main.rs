@@ -10,7 +10,9 @@ mod gl;
 mod input;
 mod palette;
 mod quick;
+mod rawterm;
 mod search;
+mod settings;
 mod tui;
 
 use std::error::Error;
@@ -90,6 +92,8 @@ struct App {
     trace_startup: bool,
     gfx: Option<Gfx>,
     error: Option<Box<dyn Error>>,
+    /// Whether this window is a dropdown (`--dropdown`).
+    dropdown: bool,
     /// Font loading started at process start, in parallel with window/GL setup.
     font_loader: Option<std::thread::JoinHandle<Result<FontSet, String>>>,
     /// GPU driver + context + shaders, started right after the event loop.
@@ -275,14 +279,41 @@ impl App {
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Gfx, Box<dyn Error>> {
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("odango")
             .with_inner_size(LogicalSize::new(960.0, 600.0))
             .with_transparent(self.config.background_opacity < 1.0);
+        if self.dropdown {
+            // Quake style: the full width of the screen, a fraction of its
+            // height, no decorations. Positioning is up to the compositor
+            // (on niri: a window rule matching this app_id).
+            attrs = attrs.with_decorations(false).with_resizable(false);
+            if let Some(monitor) = event_loop
+                .primary_monitor()
+                .or_else(|| event_loop.available_monitors().next())
+            {
+                let scale = monitor.scale_factor();
+                let size = monitor.size().to_logical::<f64>(scale);
+                attrs = attrs.with_inner_size(LogicalSize::new(
+                    size.width,
+                    size.height * self.config.dropdown_height as f64,
+                ));
+                let pos = monitor.position();
+                attrs = attrs.with_position(winit::dpi::Position::Physical(
+                    winit::dpi::PhysicalPosition::new(pos.x, pos.y),
+                ));
+            }
+        }
         // app_id (Wayland) / WM_CLASS (X11).
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
-            attrs, "odango", "odango",
+            attrs,
+            if self.dropdown {
+                "odango-dropdown"
+            } else {
+                "odango"
+            },
+            "odango",
         );
         // Main thread: window, fonts and shell, while the GL thread loads the driver.
         let window = event_loop.create_window(attrs)?;
@@ -427,6 +458,7 @@ impl App {
         if self.config.background_blur {
             gfx.set_blur(true);
         }
+        gfx.set_post_shader(self.config.custom_shader.as_deref());
         Ok(gfx)
     }
 }
@@ -1163,7 +1195,9 @@ impl Gfx {
         }
         let _ = self.surface.swap_buffers(&self.context);
         // Keep drawing while something moves (paced by vsync).
-        if self.anim.running() {
+        if self.anim.running()
+            || (config.custom_shader_animation && self.renderer.has_post_shader())
+        {
             self.window.request_redraw();
         }
         self.blink_drawn = anim::blink_step(self.blink_fade_at.elapsed());
@@ -1257,6 +1291,22 @@ impl Gfx {
         self.window.request_redraw();
     }
 
+    /// Compile the config's custom post-processing shader (`None` clears it).
+    /// On an error the previous shader stays and the message goes to stderr.
+    fn set_post_shader(&mut self, path: Option<&std::path::Path>) {
+        let source = match path.map(std::fs::read_to_string) {
+            Some(Ok(src)) => Some(src),
+            Some(Err(e)) => {
+                eprintln!("odango: custom shader: {e}");
+                return;
+            }
+            None => None,
+        };
+        if let Err(e) = self.renderer.set_post_shader(source.as_deref()) {
+            eprintln!("odango: custom shader: {e}");
+        }
+    }
+
     /// Change the font size (zoom), keeping the loaded faces.
     fn set_font_size(&mut self, size: f32) {
         let size = size.clamp(4.0, 200.0);
@@ -1295,6 +1345,9 @@ impl Gfx {
         }
         if new.background_blur != old.background_blur {
             self.set_blur(new.background_blur);
+        }
+        if new.custom_shader != old.custom_shader {
+            self.set_post_shader(new.custom_shader.as_deref());
         }
         if new.shell_integration != old.shell_integration {
             enable_shell_integration(new);
@@ -2641,6 +2694,16 @@ impl ApplicationHandler<UserEvent> for App {
     /// goes away: GL, the window and the clipboard thread must be gone first.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         drop(self.gfx.take());
+        if self.dropdown {
+            // Best effort; `odango quake` also copes with a stale file. Only
+            // remove it if a newer dropdown has not taken the name since.
+            let file = crate::cli::quake_pid_file(self.session.as_deref().unwrap_or("quake"));
+            if let Ok(text) = std::fs::read_to_string(&file)
+                && text.trim() == std::process::id().to_string()
+            {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -2717,6 +2780,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         None => None,
     };
+    let dropdown = args.iter().any(|a| a == "--dropdown");
+    if dropdown {
+        // Where `odango quake` finds this window to close it.
+        let name = session.as_deref().unwrap_or("quake");
+        let dir = odango_mux::session::socket_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join(format!("quake-{name}.pid")),
+            std::process::id().to_string(),
+        );
+    }
 
     let trace = std::env::var_os("ODANGO_TRACE_STARTUP").is_some();
     let trace_at = |phase: &str| {
@@ -2797,6 +2871,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         watching_appearance: false,
         theme_preview: None,
         session,
+        dropdown,
     };
     // `exiting` tears the window down while the display connection is alive.
     event_loop.run_app(&mut app)?;

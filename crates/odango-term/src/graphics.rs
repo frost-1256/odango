@@ -1,0 +1,1351 @@
+//! Images: the Kitty graphics protocol (`APC G … ST`) and Sixel (`DCS … q … ST`).
+//!
+//! Images are decoded to premultiplied RGBA when they arrive and kept per
+//! screen (the primary and alternate screens have separate storage, as the
+//! Kitty protocol asks). A placement puts (part of) an image at a cell; on
+//! the primary screen it is anchored to an absolute line (content line +
+//! `scrolled`), so it moves with the text and goes away when that text falls
+//! off the scrollback. The renderer reads them through [`Term::images`].
+//!
+//! Sizes are kept in cells as well as pixels: a session client may draw with
+//! another font size than the server's terminal, and must still put the
+//! image over the same cells.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::snapshot::{R, W};
+use crate::term::{State, Term};
+
+/// Image data kept per screen; the least recently used images without
+/// placements go first beyond this.
+const STORAGE_LIMIT: usize = 320 << 20;
+/// Largest image side, in pixels.
+const MAX_SIDE: u32 = 10_000;
+/// Largest file read for `t=f` / `t=t` / `t=s`.
+const MAX_FILE: u64 = 400 << 20;
+/// Ids for Sixel images (Kitty ids are chosen by applications).
+const SIXEL_IDS: u32 = 0x8000_0000;
+
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// Decoded image data.
+pub struct Image {
+    /// Unique in this process (the renderer's texture cache key).
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied RGBA, `width * height * 4` bytes.
+    pub rgba: Arc<[u8]>,
+}
+
+impl Image {
+    fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            rgba: rgba.into(),
+        }
+    }
+}
+
+struct Stored {
+    image: Image,
+    /// Kitty image number (`I=`), 0 = none.
+    number: u32,
+    /// For eviction: larger = used more recently.
+    used: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placement {
+    image: u32,
+    /// Kitty placement id (`p=`), 0 = none.
+    id: u32,
+    /// Primary screen: absolute line (content line + `scrolled`).
+    /// Alternate screen: screen row.
+    line: i64,
+    col: usize,
+    /// Cells covered.
+    cols: usize,
+    rows: usize,
+    /// Source rectangle in the image, in pixels.
+    src: [u32; 4],
+    /// Drawn rectangle relative to the top-left of the first cell, in cells.
+    rect: [f32; 4],
+    z: i32,
+}
+
+/// One image to draw: see [`Term::images`].
+pub struct ImageView<'a> {
+    pub image: &'a Image,
+    /// Content line of the top-left cell (0 = top of the screen, negative =
+    /// scrollback) and its column.
+    pub line: isize,
+    pub col: usize,
+    /// Drawn rectangle (x, y, w, h) relative to that cell, in cells.
+    pub rect: [f32; 4],
+    /// Source rectangle, normalized (u0, v0, u1, v1).
+    pub uv: [f32; 4],
+    /// Below the text when negative.
+    pub z: i32,
+}
+
+#[derive(Default)]
+pub(crate) struct Graphics {
+    images: HashMap<u32, Stored>,
+    placements: Vec<Placement>,
+    bytes: usize,
+    tick: u64,
+    next_sixel: u32,
+}
+
+impl Graphics {
+    fn touch(&mut self, id: u32) {
+        self.tick += 1;
+        if let Some(s) = self.images.get_mut(&id) {
+            s.used = self.tick;
+        }
+    }
+
+    fn insert(&mut self, id: u32, number: u32, image: Image) {
+        self.remove_image(id, false);
+        self.bytes += image.rgba.len();
+        self.tick += 1;
+        self.images.insert(
+            id,
+            Stored {
+                image,
+                number,
+                used: self.tick,
+            },
+        );
+        self.evict(id);
+    }
+
+    fn remove_image(&mut self, id: u32, placements: bool) {
+        if let Some(s) = self.images.remove(&id) {
+            self.bytes -= s.image.rgba.len();
+        }
+        if placements {
+            self.placements.retain(|p| p.image != id);
+        }
+    }
+
+    /// Stay under the storage limit, keeping `keep`.
+    fn evict(&mut self, keep: u32) {
+        while self.bytes > STORAGE_LIMIT {
+            let placed = |id: u32| self.placements.iter().any(|p| p.image == id);
+            let victim = self
+                .images
+                .iter()
+                .filter(|(id, _)| **id != keep)
+                .min_by_key(|(id, s)| (placed(**id), s.used))
+                .map(|(id, _)| *id);
+            match victim {
+                Some(id) => self.remove_image(id, true),
+                None => break,
+            }
+        }
+    }
+
+    fn by_number(&self, number: u32) -> Option<u32> {
+        self.images
+            .iter()
+            .filter(|(_, s)| s.number == number)
+            .max_by_key(|(_, s)| s.used)
+            .map(|(id, _)| *id)
+    }
+
+    /// Drop images that only `placements` referred to and nothing refers to now.
+    fn free_unplaced(&mut self, ids: &[u32]) {
+        for &id in ids {
+            if !self.placements.iter().any(|p| p.image == id) {
+                self.remove_image(id, false);
+            }
+        }
+    }
+
+    pub(crate) fn save(&self, w: &mut W) {
+        w.usize(self.images.len());
+        let mut images: Vec<_> = self.images.iter().collect();
+        images.sort_unstable_by_key(|(id, _)| **id);
+        for (id, s) in images {
+            w.u32(*id);
+            w.u32(s.number);
+            w.u64(s.used);
+            w.u32(s.image.width);
+            w.u32(s.image.height);
+            w.bytes(&s.image.rgba);
+        }
+        w.usize(self.placements.len());
+        for p in &self.placements {
+            w.u32(p.image);
+            w.u32(p.id);
+            w.u64(p.line as u64);
+            w.usize(p.col);
+            w.usize(p.cols);
+            w.usize(p.rows);
+            for v in p.src {
+                w.u32(v);
+            }
+            for v in p.rect {
+                w.u32(v.to_bits());
+            }
+            w.u32(p.z as u32);
+        }
+        w.u64(self.tick);
+        w.u32(self.next_sixel);
+    }
+
+    pub(crate) fn load(r: &mut R) -> Option<Self> {
+        let mut g = Graphics::default();
+        let n = r.len(20)?;
+        for _ in 0..n {
+            let id = r.u32()?;
+            let number = r.u32()?;
+            let used = r.u64()?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let rgba = r.bytes()?;
+            if width > MAX_SIDE
+                || height > MAX_SIDE
+                || rgba.len() != width as usize * height as usize * 4
+            {
+                return None;
+            }
+            g.bytes += rgba.len();
+            let image = Image::new(width, height, rgba.to_vec());
+            g.images.insert(
+                id,
+                Stored {
+                    image,
+                    number,
+                    used,
+                },
+            );
+        }
+        let n = r.len(40)?;
+        for _ in 0..n {
+            let p = Placement {
+                image: r.u32()?,
+                id: r.u32()?,
+                line: r.u64()? as i64,
+                col: r.usize()?,
+                cols: r.usize()?,
+                rows: r.usize()?,
+                src: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                rect: [
+                    f32::from_bits(r.u32()?),
+                    f32::from_bits(r.u32()?),
+                    f32::from_bits(r.u32()?),
+                    f32::from_bits(r.u32()?),
+                ],
+                z: r.u32()? as i32,
+            };
+            let image = g.images.get(&p.image)?;
+            let [x, y, w, h] = p.src;
+            if x.checked_add(w)? > image.image.width || y.checked_add(h)? > image.image.height {
+                return None;
+            }
+            g.placements.push(p);
+        }
+        g.tick = r.u64()?;
+        g.next_sixel = r.u32()?;
+        Some(g)
+    }
+}
+
+/// A Kitty transmission split into chunks (`m=1`), being collected.
+#[derive(Default)]
+pub(crate) struct Upload {
+    /// The first chunk's keys.
+    control: Vec<u8>,
+    /// Payload so far, base64-decoded.
+    data: Vec<u8>,
+}
+
+impl Upload {
+    pub(crate) fn save(&self, w: &mut W) {
+        w.bytes(&self.control);
+        w.bytes(&self.data);
+    }
+    pub(crate) fn load(r: &mut R) -> Option<Self> {
+        Some(Self {
+            control: r.bytes()?.to_vec(),
+            data: r.bytes()?.to_vec(),
+        })
+    }
+}
+
+/// The keys of a Kitty graphics command.
+#[derive(Clone, Copy, Debug)]
+struct Command {
+    action: u8,
+    quiet: u32,
+    format: u32,
+    medium: u8,
+    compression: u8,
+    width: u32,
+    height: u32,
+    size: u32,
+    offset: u32,
+    id: u32,
+    number: u32,
+    placement: u32,
+    more: bool,
+    src: [u32; 4],
+    cell_offset: [u32; 2],
+    cols: u32,
+    rows: u32,
+    keep_cursor: bool,
+    z: i32,
+    delete: u8,
+}
+
+impl Default for Command {
+    fn default() -> Self {
+        Self {
+            action: b't',
+            quiet: 0,
+            format: 32,
+            medium: b'd',
+            compression: 0,
+            width: 0,
+            height: 0,
+            size: 0,
+            offset: 0,
+            id: 0,
+            number: 0,
+            placement: 0,
+            more: false,
+            src: [0; 4],
+            cell_offset: [0; 2],
+            cols: 0,
+            rows: 0,
+            keep_cursor: false,
+            z: 0,
+            delete: b'a',
+        }
+    }
+}
+
+impl Command {
+    fn parse(control: &[u8]) -> Command {
+        let mut c = Command::default();
+        for pair in control.split(|&b| b == b',') {
+            let Some((&key, rest)) = pair.split_first() else {
+                continue;
+            };
+            let Some(value) = rest.strip_prefix(b"=") else {
+                continue;
+            };
+            let num = || -> u32 {
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
+            let ch = value.first().copied().unwrap_or(0);
+            match key {
+                b'a' => c.action = ch,
+                b'q' => c.quiet = num(),
+                b'f' => c.format = num(),
+                b't' => c.medium = ch,
+                b'o' => c.compression = ch,
+                b's' => c.width = num(),
+                b'v' => c.height = num(),
+                b'S' => c.size = num(),
+                b'O' => c.offset = num(),
+                b'i' => c.id = num(),
+                b'I' => c.number = num(),
+                b'p' => c.placement = num(),
+                b'm' => c.more = num() == 1,
+                b'x' => c.src[0] = num(),
+                b'y' => c.src[1] = num(),
+                b'w' => c.src[2] = num(),
+                b'h' => c.src[3] = num(),
+                b'X' => c.cell_offset[0] = num(),
+                b'Y' => c.cell_offset[1] = num(),
+                b'c' => c.cols = num(),
+                b'r' => c.rows = num(),
+                b'C' => c.keep_cursor = num() == 1,
+                b'z' => {
+                    c.z = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0)
+                }
+                b'd' => c.delete = ch,
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+/// Standard base64, skipping anything outside the alphabet (line breaks).
+fn base64_decode(input: &[u8], out: &mut Vec<u8>) {
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &b in input {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+}
+
+fn premultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+fn decode_png(data: &[u8]) -> Result<Image, &'static str> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|_| "EBADPNG:not a PNG")?;
+    let (w, h) = reader.info().size();
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return Err("EINVAL:bad image size");
+    }
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("EINVAL:bad image size")?];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|_| "EBADPNG:corrupt PNG")?;
+    let px = (w * h) as usize;
+    let mut rgba = Vec::with_capacity(px * 4);
+    let src = &buf[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(&src[..px * 4]),
+        png::ColorType::Rgb => {
+            for p in src.chunks_exact(3).take(px) {
+                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for p in src.chunks_exact(2).take(px) {
+                rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in src.iter().take(px) {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::Indexed => return Err("EBADPNG:unexpanded palette"),
+    }
+    if rgba.len() != px * 4 {
+        return Err("EBADPNG:short image");
+    }
+    premultiply(&mut rgba);
+    Ok(Image::new(w, h, rgba))
+}
+
+/// The pixels of a transmission, by medium (`t=`).
+fn read_medium(cmd: &Command, payload: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    if cmd.medium == b'd' {
+        return Ok(payload);
+    }
+    let name = String::from_utf8(payload).map_err(|_| "EINVAL:bad file name")?;
+    let path = match cmd.medium {
+        b'f' | b't' => std::path::PathBuf::from(&name),
+        b's' => {
+            if name.contains('/') {
+                return Err("EINVAL:bad shared memory name");
+            }
+            std::path::Path::new("/dev/shm").join(&name)
+        }
+        _ => return Err("EINVAL:unknown transmission medium"),
+    };
+    // Regular files only: no devices, pipes or /proc.
+    let meta = std::fs::metadata(&path).map_err(|_| "EBADF:cannot read the file")?;
+    if !meta.is_file() || path.starts_with("/proc") || path.starts_with("/sys") {
+        return Err("EBADF:not a regular file");
+    }
+    let data = {
+        use std::io::{Read, Seek};
+        let mut f = std::fs::File::open(&path).map_err(|_| "EBADF:cannot read the file")?;
+        f.seek(std::io::SeekFrom::Start(cmd.offset as u64))
+            .map_err(|_| "EBADF:bad offset")?;
+        let limit = if cmd.size > 0 {
+            cmd.size as u64
+        } else {
+            MAX_FILE
+        };
+        let mut data = Vec::new();
+        f.take(limit.min(MAX_FILE))
+            .read_to_end(&mut data)
+            .map_err(|_| "EBADF:cannot read the file")?;
+        data
+    };
+    // Temporary files and shared memory are the terminal's to remove.
+    let temporary = match cmd.medium {
+        b't' => {
+            name.contains("tty-graphics-protocol")
+                && (path.starts_with(std::env::temp_dir())
+                    || path.starts_with("/tmp")
+                    || path.starts_with("/dev/shm"))
+        }
+        b's' => true,
+        _ => false,
+    };
+    if temporary {
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(data)
+}
+
+fn decode(cmd: &Command, payload: Vec<u8>) -> Result<Image, &'static str> {
+    let mut data = read_medium(cmd, payload)?;
+    if cmd.compression == b'z' {
+        data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, MAX_FILE as usize)
+            .map_err(|_| "EINVAL:bad zlib data")?;
+    }
+    match cmd.format {
+        100 => decode_png(&data),
+        24 | 32 => {
+            let (w, h) = (cmd.width, cmd.height);
+            if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+                return Err("EINVAL:bad image size");
+            }
+            let px = w as usize * h as usize;
+            let bpp = if cmd.format == 24 { 3 } else { 4 };
+            if data.len() < px * bpp {
+                return Err("ENODATA:not enough pixel data");
+            }
+            let mut rgba = if bpp == 4 {
+                data.truncate(px * 4);
+                data
+            } else {
+                let mut v = Vec::with_capacity(px * 4);
+                for p in data.chunks_exact(3).take(px) {
+                    v.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                v
+            };
+            premultiply(&mut rgba);
+            Ok(Image::new(w, h, rgba))
+        }
+        _ => Err("EINVAL:unknown format"),
+    }
+}
+
+impl State {
+    fn graphics_mut(&mut self) -> &mut Graphics {
+        &mut self.graphics[self.modes.alt_screen as usize]
+    }
+
+    fn graphics(&self) -> &Graphics {
+        &self.graphics[self.modes.alt_screen as usize]
+    }
+
+    /// The absolute line of screen row `y` (see [`Placement::line`]).
+    fn abs_line(&self, y: usize) -> i64 {
+        if self.modes.alt_screen {
+            y as i64
+        } else {
+            y as i64 + self.scrolled as i64
+        }
+    }
+
+    /// A Kitty graphics command (`APC G<control>;<payload> ST`).
+    pub(crate) fn kitty_graphics(&mut self, data: &[u8]) {
+        let (control, payload) = match data.iter().position(|&b| b == b';') {
+            Some(i) => (&data[..i], &data[i + 1..]),
+            None => (data, &[][..]),
+        };
+        if let Some(upload) = &mut self.upload {
+            // A continuation chunk: only `m` (and `q`) count.
+            base64_decode(payload, &mut upload.data);
+            if Command::parse(control).more {
+                if upload.data.len() > MAX_FILE as usize {
+                    self.upload = None;
+                }
+                return;
+            }
+            let upload = self.upload.take().unwrap();
+            let cmd = Command::parse(&upload.control);
+            self.kitty_command(cmd, upload.data);
+            return;
+        }
+        let cmd = Command::parse(control);
+        let mut bytes = Vec::with_capacity(payload.len() / 4 * 3);
+        base64_decode(payload, &mut bytes);
+        if cmd.more && matches!(cmd.action, b't' | b'T' | b'q') {
+            self.upload = Some(Upload {
+                control: control.to_vec(),
+                data: bytes,
+            });
+            return;
+        }
+        self.kitty_command(cmd, bytes);
+    }
+
+    fn kitty_reply(&mut self, cmd: &Command, result: Result<(), &str>) {
+        if cmd.id == 0 && cmd.number == 0 {
+            return;
+        }
+        match (&result, cmd.quiet) {
+            (_, 2) | (Ok(()), 1) => return,
+            _ => {}
+        }
+        let mut reply = format!("\x1b_Gi={}", cmd.id);
+        if cmd.number != 0 {
+            reply.push_str(&format!(",I={}", cmd.number));
+        }
+        if cmd.placement != 0 {
+            reply.push_str(&format!(",p={}", cmd.placement));
+        }
+        reply.push(';');
+        reply.push_str(result.err().unwrap_or("OK"));
+        reply.push_str("\x1b\\");
+        self.responses.extend_from_slice(reply.as_bytes());
+    }
+
+    fn kitty_command(&mut self, mut cmd: Command, payload: Vec<u8>) {
+        match cmd.action {
+            b't' | b'T' | b'q' => {
+                let image = decode(&cmd, payload);
+                if cmd.action == b'q' {
+                    self.kitty_reply(&cmd, image.map(|_| ()));
+                    return;
+                }
+                let image = match image {
+                    Ok(image) => image,
+                    Err(e) => {
+                        self.kitty_reply(&cmd, Err(e));
+                        return;
+                    }
+                };
+                if cmd.id == 0 {
+                    // Only a number (or nothing): the terminal picks the id.
+                    let g = self.graphics();
+                    cmd.id = (1..SIXEL_IDS)
+                        .rev()
+                        .find(|id| !g.images.contains_key(id))
+                        .unwrap_or(1);
+                    if cmd.number == 0 && cmd.action == b't' {
+                        // Nobody can refer to it.
+                        return;
+                    }
+                }
+                let (id, number) = (cmd.id, cmd.number);
+                self.graphics_mut().insert(id, number, image);
+                let result = if cmd.action == b'T' {
+                    self.place(&cmd, id)
+                } else {
+                    Ok(())
+                };
+                self.kitty_reply(&cmd, result);
+            }
+            b'p' => {
+                let id = if cmd.id != 0 {
+                    Some(cmd.id).filter(|id| self.graphics().images.contains_key(id))
+                } else {
+                    self.graphics().by_number(cmd.number)
+                };
+                let result = match id {
+                    Some(id) => {
+                        cmd.id = id;
+                        self.place(&cmd, id)
+                    }
+                    None => Err("ENOENT:no such image"),
+                };
+                self.kitty_reply(&cmd, result);
+            }
+            b'd' => self.kitty_delete(&cmd),
+            // Animation (`f`, `a`, `c`) and the rest.
+            _ => self.kitty_reply(&cmd, Err("EINVAL:unsupported action")),
+        }
+    }
+
+    /// Put image `id` at the cursor.
+    fn place(&mut self, cmd: &Command, id: u32) -> Result<(), &'static str> {
+        let (iw, ih) = {
+            let s = &self.graphics().images[&id];
+            (s.image.width, s.image.height)
+        };
+        let [sx, sy, sw, sh] = cmd.src;
+        if sx >= iw || sy >= ih {
+            return Err("EINVAL:source rectangle outside the image");
+        }
+        let sw = if sw == 0 { iw - sx } else { sw.min(iw - sx) };
+        let sh = if sh == 0 { ih - sy } else { sh.min(ih - sy) };
+        let (cw, ch) = (self.cell_px.0.max(1) as f32, self.cell_px.1.max(1) as f32);
+        let ox = (cmd.cell_offset[0] as f32 / cw).min(0.999);
+        let oy = (cmd.cell_offset[1] as f32 / ch).min(0.999);
+        let (w, h) = match (cmd.cols, cmd.rows) {
+            (0, 0) => (sw as f32 / cw, sh as f32 / ch),
+            (c, 0) => {
+                let w = c as f32;
+                (w, w * cw * sh as f32 / sw as f32 / ch)
+            }
+            (0, r) => {
+                let h = r as f32;
+                (h * ch * sw as f32 / sh as f32 / cw, h)
+            }
+            (c, r) => (c as f32, r as f32),
+        };
+        let cols = ((ox + w).ceil() as usize).max(1);
+        let rows = ((oy + h).ceil() as usize).max(1);
+        let placement = Placement {
+            image: id,
+            id: cmd.placement,
+            line: self.abs_line(self.cursor.y),
+            col: self.cursor.x,
+            cols,
+            rows,
+            src: [sx, sy, sw, sh],
+            rect: [ox, oy, w, h],
+            z: cmd.z,
+        };
+        self.add_placement(placement);
+        if !cmd.keep_cursor {
+            self.move_past(placement.col, cols, rows);
+        }
+        Ok(())
+    }
+
+    fn add_placement(&mut self, placement: Placement) {
+        let oldest = self.abs_line(0) - self.grid.scrollback.len() as i64;
+        let g = self.graphics_mut();
+        if placement.id != 0 {
+            g.placements
+                .retain(|p| !(p.image == placement.image && p.id == placement.id));
+        }
+        // Placements whose text fell off the scrollback.
+        g.placements.retain(|p| p.line + p.rows as i64 > oldest);
+        g.placements.push(placement);
+        g.touch(placement.image);
+        self.dirty = true;
+    }
+
+    /// Kitty: the cursor goes to the cell after the image's last column, on
+    /// its last row.
+    fn move_past(&mut self, col: usize, cols: usize, rows: usize) {
+        for _ in 1..rows {
+            self.linefeed();
+        }
+        let x = col + cols;
+        if x >= self.cols {
+            self.cursor.x = self.cols - 1;
+            self.cursor.wrap_pending = true;
+        } else {
+            self.cursor.x = x;
+        }
+    }
+
+    fn kitty_delete(&mut self, cmd: &Command) {
+        let free = cmd.delete.is_ascii_uppercase();
+        let what = cmd.delete.to_ascii_lowercase();
+        let screen = (self.abs_line(0), self.abs_line(self.rows - 1));
+        let cursor = (self.abs_line(self.cursor.y), self.cursor.x);
+        // `x` / `y` are 1-based cell coordinates here.
+        let cell = (
+            self.abs_line(cmd.src[1].saturating_sub(1) as usize),
+            cmd.src[0].saturating_sub(1) as usize,
+        );
+        let number_id = (what == b'n')
+            .then(|| self.graphics().by_number(cmd.number))
+            .flatten();
+        let covers = |p: &Placement, line: i64, col: usize| {
+            (p.line..p.line + p.rows as i64).contains(&line)
+                && (p.col..p.col + p.cols).contains(&col)
+        };
+        let matches = |p: &Placement| -> bool {
+            match what {
+                b'a' => p.line <= screen.1 && p.line + p.rows as i64 > screen.0,
+                b'i' => p.image == cmd.id && (cmd.placement == 0 || p.id == cmd.placement),
+                b'n' => Some(p.image) == number_id,
+                b'c' => covers(p, cursor.0, cursor.1),
+                b'p' => covers(p, cell.0, cell.1),
+                b'q' => covers(p, cell.0, cell.1) && p.z == cmd.z,
+                b'x' => (p.col..p.col + p.cols).contains(&cell.1),
+                b'y' => (p.line..p.line + p.rows as i64).contains(&cell.0),
+                b'z' => p.z == cmd.z,
+                b'r' => (cmd.src[0]..=cmd.src[1]).contains(&p.image),
+                _ => false,
+            }
+        };
+        let g = &mut self.graphics[self.modes.alt_screen as usize];
+        let mut affected: Vec<u32> = g
+            .placements
+            .iter()
+            .filter(|p| matches(p))
+            .map(|p| p.image)
+            .collect();
+        g.placements.retain(|p| !matches(p));
+        if free {
+            // Deleting by id / number frees the image even if never placed.
+            match what {
+                b'i' if cmd.placement == 0 => affected.push(cmd.id),
+                b'n' => affected.extend(number_id),
+                _ => {}
+            }
+            affected.sort_unstable();
+            affected.dedup();
+            g.free_unplaced(&affected);
+        }
+        self.dirty = true;
+    }
+
+    /// ED 2 / ED 3 / RIS: placements on the screen / in the scrollback go.
+    pub(crate) fn clear_images(&mut self, screen: bool, scrollback: bool) {
+        let top = self.abs_line(0);
+        let bottom = self.abs_line(self.rows - 1);
+        let g = self.graphics_mut();
+        let before = g.placements.len();
+        g.placements.retain(|p| {
+            let end = p.line + p.rows as i64 - 1;
+            let on_screen = p.line <= bottom && end >= top;
+            let in_scrollback = p.line < top;
+            !(screen && on_screen || scrollback && in_scrollback)
+        });
+        if g.placements.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// A DCS string: Sixel images (`P1;P2;P3 q …`); the rest is ignored.
+    pub(crate) fn dcs(&mut self, data: &[u8]) {
+        let start = data
+            .iter()
+            .position(|b| !(b.is_ascii_digit() || *b == b';'))
+            .unwrap_or(data.len());
+        if data.get(start) != Some(&b'q') {
+            return;
+        }
+        let params: Vec<u32> = data[..start]
+            .split(|&b| b == b';')
+            .map(|p| {
+                std::str::from_utf8(p)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            })
+            .collect();
+        let transparent = params.get(1) == Some(&1);
+        let Some(image) = sixel::decode(&data[start + 1..], transparent) else {
+            return;
+        };
+        let g = self.graphics_mut();
+        let id = SIXEL_IDS + g.next_sixel % SIXEL_IDS;
+        g.next_sixel = g.next_sixel.wrapping_add(1);
+        let (w, h) = (image.width, image.height);
+        g.insert(id, 0, image);
+        let (cw, ch) = (self.cell_px.0.max(1) as f32, self.cell_px.1.max(1) as f32);
+        let (wc, hc) = (w as f32 / cw, h as f32 / ch);
+        let cols = (wc.ceil() as usize).max(1);
+        let rows = (hc.ceil() as usize).max(1);
+        let col = self.cursor.x;
+        // Make room first: the image starts at the cursor and scrolls the
+        // screen like text would.
+        for _ in 1..rows {
+            self.linefeed();
+        }
+        let top = self.cursor.y + 1 - rows.min(self.cursor.y + 1);
+        // The image replaces the text under it (drawn below the text, so
+        // later text shows on top, as on a VT340).
+        let end = (col + cols).min(self.cols);
+        let blank = crate::cell::Cell::default();
+        for y in top..=self.cursor.y {
+            let row = &mut self.grid.rows[y];
+            for cell in &mut row.cells[col..end] {
+                *cell = blank;
+            }
+        }
+        let placement = Placement {
+            image: id,
+            id: 0,
+            line: self.abs_line(top),
+            col,
+            cols,
+            rows,
+            src: [0, 0, w, h],
+            rect: [0.0, 0.0, wc, hc],
+            z: -1,
+        };
+        self.add_placement(placement);
+        // As in xterm: the cursor stays on the image's last text row, at the
+        // column the image started (applications send the newline).
+        self.cursor.x = col;
+        self.cursor.wrap_pending = false;
+    }
+}
+
+impl Term {
+    /// The images to draw on the screen and in the scrollback, in drawing
+    /// order (lowest `z` first).
+    pub fn images(&self) -> Vec<ImageView<'_>> {
+        let s = &self.state;
+        let g = s.graphics();
+        let base = s.abs_line(0);
+        let first = self.first_line() as i64;
+        let mut out: Vec<ImageView> = g
+            .placements
+            .iter()
+            .filter_map(|p| {
+                let line = p.line - base;
+                if line + (p.rows as i64) <= first || line >= s.rows as i64 {
+                    return None;
+                }
+                let stored = g.images.get(&p.image)?;
+                let (iw, ih) = (stored.image.width as f32, stored.image.height as f32);
+                let [x, y, w, h] = p.src.map(|v| v as f32);
+                Some(ImageView {
+                    image: &stored.image,
+                    line: line as isize,
+                    col: p.col,
+                    rect: p.rect,
+                    uv: [x / iw, y / ih, (x + w) / iw, (y + h) / ih],
+                    z: p.z,
+                })
+            })
+            .collect();
+        out.sort_by_key(|v| v.z);
+        out
+    }
+
+    /// Size of a cell in pixels, for image placement and size reports.
+    pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.state.cell_px = (width, height);
+        }
+    }
+
+    pub fn cell_size(&self) -> (u32, u32) {
+        self.state.cell_px
+    }
+}
+
+mod sixel {
+    use super::{Image, MAX_SIDE};
+
+    /// VT340 default colors, in percent.
+    const DEFAULT: [[u8; 3]; 16] = [
+        [0, 0, 0],
+        [20, 20, 80],
+        [80, 13, 13],
+        [20, 80, 20],
+        [80, 20, 80],
+        [20, 80, 80],
+        [80, 80, 20],
+        [53, 53, 53],
+        [26, 26, 26],
+        [33, 33, 60],
+        [60, 26, 26],
+        [33, 60, 33],
+        [60, 33, 60],
+        [33, 60, 60],
+        [60, 60, 33],
+        [80, 80, 80],
+    ];
+
+    /// Pixels at most (the image is kept as RGBA).
+    const MAX_PIXELS: usize = 32 << 20;
+
+    fn pct(v: u32) -> u8 {
+        (v.min(100) * 255 / 100) as u8
+    }
+
+    /// DEC HLS: hue 0 = blue, 120 = red, 240 = green.
+    pub(super) fn hls(h: u32, l: u32, s: u32) -> [u8; 3] {
+        let h = ((h + 240) % 360) as f32 / 360.0;
+        let l = l.min(100) as f32 / 100.0;
+        let s = s.min(100) as f32 / 100.0;
+        if s == 0.0 {
+            let v = (l * 255.0).round() as u8;
+            return [v, v, v];
+        }
+        let q = if l < 0.5 {
+            l * (1.0 + s)
+        } else {
+            l + s - l * s
+        };
+        let p = 2.0 * l - q;
+        let f = |mut t: f32| {
+            t = t.rem_euclid(1.0);
+            let v = if t < 1.0 / 6.0 {
+                p + (q - p) * 6.0 * t
+            } else if t < 0.5 {
+                q
+            } else if t < 2.0 / 3.0 {
+                p + (q - p) * (2.0 / 3.0 - t) * 6.0
+            } else {
+                p
+            };
+            (v * 255.0).round() as u8
+        };
+        [f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0)]
+    }
+
+    struct Canvas {
+        w: usize,
+        h: usize,
+        px: Vec<u32>,
+        /// Extent actually drawn.
+        max_x: usize,
+        max_y: usize,
+    }
+
+    impl Canvas {
+        fn ensure(&mut self, w: usize, h: usize) -> bool {
+            if w <= self.w && h <= self.h {
+                return true;
+            }
+            let nw = w
+                .max(self.w)
+                .next_power_of_two()
+                .min(MAX_SIDE as usize)
+                .max(w);
+            let nh = h
+                .max(self.h)
+                .next_power_of_two()
+                .min(MAX_SIDE as usize)
+                .max(h);
+            if nw > MAX_SIDE as usize || nh > MAX_SIDE as usize || nw * nh > MAX_PIXELS {
+                return false;
+            }
+            let mut px = vec![0u32; nw * nh];
+            for y in 0..self.h {
+                px[y * nw..y * nw + self.w].copy_from_slice(&self.px[y * self.w..(y + 1) * self.w]);
+            }
+            self.px = px;
+            self.w = nw;
+            self.h = nh;
+            true
+        }
+    }
+
+    pub(super) fn decode(data: &[u8], transparent: bool) -> Option<Image> {
+        let mut palette = [0u32; 256];
+        for (i, c) in DEFAULT.iter().enumerate() {
+            palette[i] =
+                u32::from_le_bytes([pct(c[0] as u32), pct(c[1] as u32), pct(c[2] as u32), 255]);
+        }
+        let mut canvas = Canvas {
+            w: 0,
+            h: 0,
+            px: Vec::new(),
+            max_x: 0,
+            max_y: 0,
+        };
+        let mut declared = (0usize, 0usize);
+        let mut color = palette[0];
+        let (mut x, mut y) = (0usize, 0usize);
+        let mut i = 0;
+        // Numbers after `"`, `#` or `!`.
+        let numbers = |i: &mut usize| -> Vec<u32> {
+            let mut out = vec![0u32];
+            while let Some(&b) = data.get(*i) {
+                match b {
+                    b'0'..=b'9' => {
+                        let last = out.last_mut().unwrap();
+                        *last = last.saturating_mul(10).saturating_add((b - b'0') as u32);
+                    }
+                    b';' => out.push(0),
+                    _ => break,
+                }
+                *i += 1;
+            }
+            out
+        };
+        while i < data.len() {
+            let b = data[i];
+            i += 1;
+            match b {
+                b'"' => {
+                    let n = numbers(&mut i);
+                    if n.len() >= 4 {
+                        declared = (n[2] as usize, n[3] as usize);
+                        if !canvas.ensure(declared.0, declared.1) {
+                            return None;
+                        }
+                    }
+                }
+                b'#' => {
+                    let n = numbers(&mut i);
+                    let reg = n[0] as usize % 256;
+                    if n.len() >= 5 {
+                        let rgb = match n[1] {
+                            1 => hls(n[2], n[3], n[4]),
+                            _ => [pct(n[2]), pct(n[3]), pct(n[4])],
+                        };
+                        palette[reg] = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 255]);
+                    }
+                    color = palette[reg];
+                }
+                b'!' => {
+                    let n = numbers(&mut i)[0] as usize;
+                    if let Some(&c) = data.get(i)
+                        && (0x3f..=0x7e).contains(&c)
+                    {
+                        i += 1;
+                        if !paint(&mut canvas, x, y, c - 0x3f, n.min(MAX_SIDE as usize), color) {
+                            return None;
+                        }
+                        x += n;
+                    }
+                }
+                b'$' => x = 0,
+                b'-' => {
+                    x = 0;
+                    y += 6;
+                }
+                0x3f..=0x7e => {
+                    if !paint(&mut canvas, x, y, b - 0x3f, 1, color) {
+                        return None;
+                    }
+                    x += 1;
+                }
+                _ => {}
+            }
+        }
+        let w = if declared.0 > 0 {
+            declared.0.max(canvas.max_x)
+        } else {
+            canvas.max_x
+        };
+        let h = if declared.1 > 0 {
+            declared.1
+        } else {
+            canvas.max_y
+        };
+        let (w, h) = (w.min(canvas.w), h.min(canvas.h));
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let background = if transparent { 0 } else { palette[0] };
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for row in 0..h {
+            for &p in &canvas.px[row * canvas.w..row * canvas.w + w] {
+                let p = if p == 0 { background } else { p };
+                rgba.extend_from_slice(&p.to_le_bytes());
+            }
+        }
+        Some(Image::new(w as u32, h as u32, rgba))
+    }
+
+    /// Draw one sixel (6 vertical pixels, `bits`) `count` times from (x, y).
+    fn paint(c: &mut Canvas, x: usize, y: usize, bits: u8, count: usize, color: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if bits == 0 {
+            c.max_x = c.max_x.max(x + count);
+            return true;
+        }
+        if !c.ensure(x + count, y + 6) {
+            return false;
+        }
+        for i in 0..6 {
+            if bits & (1 << i) != 0 {
+                let row = (y + i) * c.w;
+                c.px[row + x..row + x + count].fill(color);
+                c.max_y = c.max_y.max(y + i + 1);
+            }
+        }
+        c.max_x = c.max_x.max(x + count);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term() -> Term {
+        let mut t = Term::new(20, 10);
+        t.set_cell_size(10, 20);
+        t
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        for data in [&b""[..], b"a", b"ab", b"abc", b"\xff\x00\x10hello"] {
+            let mut out = Vec::new();
+            base64_decode(b64(data).as_bytes(), &mut out);
+            assert_eq!(out, data);
+        }
+    }
+
+    #[test]
+    fn transmit_and_display_rgba() {
+        let mut t = term();
+        // 20x40 px = 2x2 cells, red, half transparent.
+        let px: Vec<u8> = [255u8, 0, 0, 128].repeat(20 * 40);
+        t.advance(format!("ab\x1b_Ga=T,f=32,s=20,v=40,i=7;{}\x1b\\", b64(&px)).as_bytes());
+        assert_eq!(t.take_responses(), b"\x1b_Gi=7;OK\x1b\\");
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        let v = &images[0];
+        assert_eq!((v.line, v.col), (0, 2));
+        assert_eq!(v.rect, [0.0, 0.0, 2.0, 2.0]);
+        assert_eq!(&v.image.rgba[..4], &[128, 0, 0, 128]);
+        // The cursor goes after the image, on its last row.
+        assert_eq!((t.cursor().x, t.cursor().y), (4, 1));
+    }
+
+    #[test]
+    fn chunks_numbers_and_quiet() {
+        let mut t = term();
+        let data = b64(&[0u8, 255, 0].repeat(10 * 20));
+        let (a, b) = data.split_at(100);
+        t.advance(format!("\x1b_Gf=24,s=10,v=20,I=5,m=1;{a}\x1b\\\x1b_Gm=0;{b}\x1b\\").as_bytes());
+        let reply = String::from_utf8(t.take_responses()).unwrap();
+        assert!(reply.ends_with(",I=5;OK\x1b\\"), "{reply}");
+        assert!(t.images().is_empty());
+        // Put it by number, quietly.
+        t.advance(b"\x1b_Ga=p,I=5,q=1\x1b\\");
+        assert!(t.take_responses().is_empty());
+        assert_eq!(t.images().len(), 1);
+        t.advance(b"\x1b_Ga=p,i=99\x1b\\");
+        assert_eq!(t.take_responses(), b"\x1b_Gi=99;ENOENT:no such image\x1b\\");
+    }
+
+    #[test]
+    fn placements_scroll_with_text_and_get_deleted() {
+        let mut t = term();
+        let px = b64(&[1u8, 2, 3, 255].repeat(10 * 20));
+        t.advance(format!("\x1b_Ga=T,f=32,s=10,v=20,i=1,q=2;{px}\x1b\\").as_bytes());
+        t.advance(b"\r\n".repeat(12).as_slice());
+        let images = t.images();
+        assert_eq!(images[0].line, -3);
+        // Delete by id: placements go, the image stays for later puts.
+        t.advance(b"\x1b_Ga=d,d=i,i=1\x1b\\");
+        assert!(t.images().is_empty());
+        t.advance(b"\x1b_Ga=p,i=1,q=2\x1b\\");
+        assert_eq!(t.images().len(), 1);
+        // Uppercase frees the data.
+        t.advance(b"\x1b_Ga=d,d=I,i=1\x1b\\\x1b_Ga=p,i=1\x1b\\");
+        assert!(t.take_responses().ends_with(b"ENOENT:no such image\x1b\\"));
+        // Clearing the screen removes what is on it.
+        t.advance(format!("\x1b_Ga=T,f=32,s=10,v=20,i=2,q=2;{px}\x1b\\").as_bytes());
+        t.advance(b"\x1b[2J");
+        assert!(t.images().is_empty());
+    }
+
+    #[test]
+    fn png_and_zlib() {
+        // A 2x1 PNG: one opaque blue pixel, one transparent.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0, 0, 255, 255, 9, 9, 9, 0]).unwrap();
+        }
+        let mut t = term();
+        t.advance(format!("\x1b_Ga=T,f=100,i=3;{}\x1b\\", b64(&png_bytes)).as_bytes());
+        assert_eq!(t.take_responses(), b"\x1b_Gi=3;OK\x1b\\");
+        assert_eq!(&*t.images()[0].image.rgba, &[0, 0, 255, 255, 0, 0, 0, 0]);
+        let raw = [7u8, 8, 9].repeat(4);
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        t.advance(format!("\x1b_Ga=t,f=24,o=z,s=2,v=2,i=4;{}\x1b\\", b64(&z)).as_bytes());
+        assert_eq!(t.take_responses(), b"\x1b_Gi=4;OK\x1b\\");
+        t.advance(b"\x1b_Ga=t,f=100,i=5;AAAA\x1b\\");
+        assert!(t.take_responses().starts_with(b"\x1b_Gi=5;EBADPNG"));
+    }
+
+    #[test]
+    fn files_are_read_and_temporary_ones_removed() {
+        let dir = std::env::temp_dir().join(format!("odango-gfx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tty-graphics-protocol-x");
+        std::fs::write(&path, [1u8, 2, 3].repeat(4)).unwrap();
+        let mut t = term();
+        let name = b64(path.to_str().unwrap().as_bytes());
+        t.advance(format!("\x1b_Ga=t,t=t,f=24,s=2,v=2,i=1;{name}\x1b\\").as_bytes());
+        assert_eq!(t.take_responses(), b"\x1b_Gi=1;OK\x1b\\");
+        assert!(!path.exists());
+        let dev = b64(b"/dev/zero");
+        t.advance(format!("\x1b_Ga=t,t=f,f=24,s=2,v=2,i=2;{dev}\x1b\\").as_bytes());
+        assert!(t.take_responses().starts_with(b"\x1b_Gi=2;EBADF"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sixel_image() {
+        let mut t = term();
+        t.advance(b"x\r\n");
+        // 3 columns of red, 12 pixels tall (two bands), declared 3x12.
+        t.advance(b"\x1bP0;1q\"1;1;3;12#1;2;100;0;0#1!3~-!3~\x1b\\");
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        let v = &images[0];
+        assert_eq!((v.image.width, v.image.height), (3, 12));
+        assert_eq!(&v.image.rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(v.z, -1);
+        assert_eq!((v.line, v.col), (1, 0));
+        // On the image's last row, at its column.
+        assert_eq!((t.cursor().x, t.cursor().y), (0, 1));
+        assert!(sixel::decode(b"#0;1;0;50;100", false).is_none());
+    }
+
+    #[test]
+    fn sixel_hls() {
+        assert_eq!(sixel::hls(120, 50, 100), [255, 0, 0]);
+        assert_eq!(sixel::hls(0, 50, 100), [0, 0, 255]);
+    }
+
+    #[test]
+    fn snapshot_keeps_images() {
+        let mut t = term();
+        let px = b64(&[5u8, 6, 7, 255].repeat(4));
+        t.advance(format!("\x1b_Ga=T,f=32,s=2,v=2,i=9,q=2;{px}\x1b\\").as_bytes());
+        // Mid-upload too.
+        t.advance(format!("\x1b_Ga=T,f=32,s=2,v=2,i=10,q=2,m=1;{}\x1b\\", &px[..8]).as_bytes());
+        let mut copy = Term::restore(&t.snapshot()).unwrap();
+        for term in [&mut t, &mut copy] {
+            term.advance(format!("\x1b_Gm=0;{}\x1b\\", &px[8..]).as_bytes());
+        }
+        let ids = |t: &Term| -> Vec<(isize, usize, Vec<u8>)> {
+            t.images()
+                .iter()
+                .map(|v| (v.line, v.col, v.image.rgba.to_vec()))
+                .collect()
+        };
+        assert_eq!(ids(&t).len(), 2);
+        assert_eq!(ids(&t), ids(&copy));
+        assert_eq!(t.snapshot(), copy.snapshot());
+    }
+}

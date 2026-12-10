@@ -1,9 +1,11 @@
 //! GPU renderer (OpenGL 3.3 / OpenGL ES 3.0 via `glow`).
 //!
 //! Everything (backgrounds, cursor, decorations, glyphs) is one instanced quad
-//! type drawn with a single draw call per frame.
+//! type drawn with a single draw call per frame, plus one draw per image
+//! (Kitty graphics / Sixel), each with its own texture.
 
 mod atlas;
+mod post;
 mod program;
 mod sprites;
 
@@ -58,6 +60,12 @@ struct GlyphEntry {
 
 type GlyphKey = (FaceId, u16, bool);
 
+/// An image quad (`KIND_COLOR`) and the texture it samples.
+struct ImageDraw {
+    serial: u64,
+    inst: Instance,
+}
+
 pub struct Renderer {
     gl: glow::Context,
     program: Option<glow::Program>,
@@ -83,6 +91,18 @@ pub struct Renderer {
     clear_color: Rgb,
     /// Opacity of the default background (`background_opacity`).
     bg_alpha: f32,
+    /// Images below and above the text, in drawing order.
+    images_below: Vec<ImageDraw>,
+    images_above: Vec<ImageDraw>,
+    /// Foreground instances that belong to panes (images above the text go
+    /// after these, under overlays and labels).
+    pane_fg_end: usize,
+    /// Image textures by `Image::serial`, and whether this frame uses them.
+    textures: HashMap<u64, (glow::Texture, bool)>,
+    /// `#version` line for this GL flavor (custom shaders are compiled later).
+    glsl_header: &'static str,
+    /// The custom post-processing shader.
+    post: Option<post::Post>,
 }
 
 /// One pane to draw: its terminal and where its cells go.
@@ -241,8 +261,33 @@ impl Renderer {
                 viewport: (1, 1),
                 clear_color: Rgb(0, 0, 0),
                 bg_alpha: 1.0,
+                images_below: Vec::new(),
+                images_above: Vec::new(),
+                pane_fg_end: 0,
+                textures: HashMap::new(),
+                glsl_header: header,
+                post: None,
             })
         }
+    }
+
+    /// Use `source` (Shadertoy-style `mainImage`, see `post.rs`) to post-process
+    /// every frame; `None` turns it off. On a compile error the previous
+    /// shader stays and the error is the compiler's log.
+    pub fn set_post_shader(&mut self, source: Option<&str>) -> Result<(), String> {
+        let new = match source {
+            Some(src) => Some(unsafe { post::Post::new(&self.gl, self.glsl_header, src)? }),
+            None => None,
+        };
+        if let Some(old) = std::mem::replace(&mut self.post, new) {
+            unsafe { old.delete(&self.gl) };
+        }
+        Ok(())
+    }
+
+    /// Whether a custom shader post-processes the frames.
+    pub fn has_post_shader(&self) -> bool {
+        self.post.is_some()
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -280,6 +325,11 @@ impl Renderer {
     fn build(&mut self, scene: &Scene, fonts: &mut FontSet, config: &Config) -> bool {
         self.backgrounds.clear();
         self.foregrounds.clear();
+        self.images_below.clear();
+        self.images_above.clear();
+        for used in self.textures.values_mut() {
+            used.1 = false;
+        }
         self.bg_alpha = config.background_opacity;
         // A lone pane colors the whole window (padding included) with its
         // background, which the application may have changed (OSC 11).
@@ -297,6 +347,7 @@ impl Renderer {
                 return false;
             }
         }
+        self.pane_fg_end = self.foregrounds.len();
         for &(r, color) in &scene.overlays {
             self.foregrounds.push(rect(r[0], r[1], r[2], r[3], color));
         }
@@ -598,6 +649,84 @@ impl Renderer {
             {
                 clip_instance(inst, clip);
             }
+        }
+        // Images, cut to the cells (they may reach past the last row).
+        let image_clip = match pane.clip {
+            Some(c) => intersect(c, cells),
+            None => cells,
+        };
+        for view in term.images() {
+            let line = view.line - top;
+            let [rx, ry, rw, rh] = view.rect;
+            let mut inst = Instance {
+                rect: [
+                    ox + (view.col as f32 + rx) * cw,
+                    oy + (line as f32 + ry) * ch + pane.scroll_px,
+                    rw * cw,
+                    rh * ch,
+                ],
+                uv: view.uv,
+                // Above the text, dimming fades the image itself (the dim
+                // overlay is drawn under it).
+                color: [1.0, 1.0, 1.0, if view.z < 0 { 1.0 } else { 1.0 - pane.dim }],
+                kind: KIND_COLOR,
+            };
+            clip_instance(&mut inst, image_clip);
+            if inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
+                continue;
+            }
+            if !self.image_texture(view.image) {
+                continue;
+            }
+            let draw = ImageDraw {
+                serial: view.image.serial,
+                inst,
+            };
+            if view.z < 0 {
+                self.images_below.push(draw);
+            } else {
+                self.images_above.push(draw);
+            }
+        }
+        true
+    }
+
+    /// Make sure `image` has a texture; false if it cannot get one.
+    fn image_texture(&mut self, image: &odango_term::Image) -> bool {
+        if let Some(t) = self.textures.get_mut(&image.serial) {
+            t.1 = true;
+            return true;
+        }
+        let gl = &self.gl;
+        unsafe {
+            let Ok(texture) = gl.create_texture() else {
+                return false;
+            };
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for (param, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                image.width as i32,
+                image.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&image.rgba)),
+            );
+            // Back to the color atlas, which unit 1 normally holds.
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.color.texture));
+            gl.active_texture(glow::TEXTURE0);
+            self.textures.insert(image.serial, (texture, true));
         }
         true
     }
@@ -929,6 +1058,21 @@ impl Renderer {
     /// Draw the prepared frame.
     pub fn render(&mut self) -> Result<(), String> {
         self.finish_link()?;
+        if let Some(post) = &mut self.post {
+            unsafe { post.begin(&self.gl, self.viewport) };
+        }
+        let result = self.draw_frame();
+        if let Some(post) = &mut self.post {
+            unsafe {
+                // (Core profiles need a vertex array bound for any draw.)
+                self.gl.bind_vertex_array(Some(self.vao));
+                post.finish(&self.gl, self.mask.texture);
+            }
+        }
+        result
+    }
+
+    fn draw_frame(&mut self) -> Result<(), String> {
         let gl = &self.gl;
         let count = self.backgrounds.len() + self.foregrounds.len();
         unsafe {
@@ -940,6 +1084,15 @@ impl Renderer {
             if count == 0 {
                 return Ok(());
             }
+
+            // Textures of images no longer shown.
+            self.textures.retain(|_, (texture, used)| {
+                if !*used {
+                    gl.delete_texture(*texture);
+                }
+                *used
+            });
+            let count = count + self.images_below.len() + self.images_above.len();
 
             gl.use_program(self.program);
             gl.uniform_2_f32(
@@ -970,9 +1123,87 @@ impl Renderer {
                 (self.backgrounds.len() * size_of::<Instance>()) as i32,
                 as_bytes(&self.foregrounds),
             );
-            gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count as i32);
+            if self.images_below.is_empty() && self.images_above.is_empty() {
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count as i32);
+                return Ok(());
+            }
+            // With images: backgrounds, images below the text, the panes'
+            // foregrounds, images above the text, then overlays and labels.
+            let (nb, nf) = (self.backgrounds.len(), self.foregrounds.len());
+            let images: Vec<Instance> = self
+                .images_below
+                .iter()
+                .chain(&self.images_above)
+                .map(|d| d.inst)
+                .collect();
+            gl.buffer_sub_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                ((nb + nf) * size_of::<Instance>()) as i32,
+                as_bytes(&images),
+            );
+            self.draw_range(0, nb);
+            let first_image = nb + nf;
+            self.draw_images(first_image, true);
+            self.draw_range(nb, self.pane_fg_end);
+            self.draw_images(first_image + self.images_below.len(), false);
+            self.draw_range(nb + self.pane_fg_end, nf - self.pane_fg_end);
+            self.point_attributes(0);
         }
         Ok(())
+    }
+
+    /// Point the instance attributes at instance `first` of the buffer.
+    unsafe fn point_attributes(&self, first: usize) {
+        let stride = (INSTANCE_FLOATS * 4) as i32;
+        let base = (first * size_of::<Instance>()) as i32;
+        for (index, (size, offset)) in [(4, 0), (4, 16), (4, 32), (1, 48)].into_iter().enumerate() {
+            unsafe {
+                self.gl.vertex_attrib_pointer_f32(
+                    index as u32,
+                    size,
+                    glow::FLOAT,
+                    false,
+                    stride,
+                    base + offset,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_range(&self, first: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        unsafe {
+            self.point_attributes(first);
+            self.gl
+                .draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count as i32);
+        }
+    }
+
+    /// One draw per image, its texture on unit 1 (where the color atlas is).
+    unsafe fn draw_images(&self, first: usize, below: bool) {
+        let draws = if below {
+            &self.images_below
+        } else {
+            &self.images_above
+        };
+        if draws.is_empty() {
+            return;
+        }
+        let gl = &self.gl;
+        unsafe {
+            gl.active_texture(glow::TEXTURE1);
+            for (i, d) in draws.iter().enumerate() {
+                let Some((texture, _)) = self.textures.get(&d.serial) else {
+                    continue;
+                };
+                gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                self.draw_range(first + i, 1);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.color.texture));
+            gl.active_texture(glow::TEXTURE0);
+        }
     }
 }
 
@@ -986,6 +1217,12 @@ impl Drop for Renderer {
             self.gl.delete_buffer(self.vbo);
             self.mask.delete(&self.gl);
             self.color.delete(&self.gl);
+            for (texture, _) in self.textures.values() {
+                self.gl.delete_texture(*texture);
+            }
+            if let Some(post) = &self.post {
+                post.delete(&self.gl);
+            }
         }
     }
 }

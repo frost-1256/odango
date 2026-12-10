@@ -10,7 +10,6 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::os::fd::AsFd;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -19,7 +18,8 @@ use odango_mux::proto::ClientKind;
 use odango_mux::session;
 use odango_mux::{Mux, MuxEvent, PaneId, PaneSize};
 use odango_term::{Cell, Color, CursorShape, Flags, Modes, MouseEncoding, MouseMode, Term};
-use rustix::termios::{self, OptionalActions, Termios};
+
+use crate::rawterm::{RawMode, term_size};
 
 const PREFIX: u8 = 0x1c; // Ctrl+\
 
@@ -27,50 +27,6 @@ enum Ev {
     Mux(MuxEvent),
     Input(Vec<u8>),
     InputClosed,
-}
-
-/// Puts the terminal back however `run` ends.
-struct RawMode {
-    saved: Termios,
-}
-
-impl RawMode {
-    fn enter() -> std::io::Result<Self> {
-        let stdin = std::io::stdin();
-        let saved = termios::tcgetattr(stdin.as_fd())?;
-        let mut raw = saved.clone();
-        raw.make_raw();
-        termios::tcsetattr(stdin.as_fd(), OptionalActions::Flush, &raw)?;
-        // Alternate screen, and a clean slate of modes.
-        let mut out = std::io::stdout();
-        let _ = out.write_all(b"\x1b[?1049h\x1b[H\x1b[2J");
-        let _ = out.flush();
-        Ok(Self { saved })
-    }
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        let mut out = std::io::stdout();
-        // Every mode a pane may have turned on, off again.
-        let _ = out.write_all(
-            b"\x1b[0m\x1b[?1l\x1b>\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\
-              \x1b[?1006l\x1b[0 q\x1b[?25h\x1b[?1049l",
-        );
-        let _ = out.flush();
-        let _ = termios::tcsetattr(
-            std::io::stdin().as_fd(),
-            OptionalActions::Flush,
-            &self.saved,
-        );
-    }
-}
-
-fn term_size() -> (u16, u16) {
-    match termios::tcgetwinsize(std::io::stdout().as_fd()) {
-        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 1 => (ws.ws_col, ws.ws_row),
-        _ => (80, 24),
-    }
 }
 
 /// The pane area: everything but the status line.

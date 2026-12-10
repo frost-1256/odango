@@ -5,6 +5,7 @@
 
 mod cell;
 mod deco;
+mod graphics;
 mod grid;
 mod osc;
 pub mod parser;
@@ -17,6 +18,7 @@ pub mod workload;
 
 pub use cell::{Cell, Color, Flags, UnderlineStyle};
 pub use deco::Hyperlink;
+pub use graphics::{Image, ImageView};
 pub use grid::Row;
 pub use regex;
 pub use selection::{Point, SelectionKind, SelectionSpans};

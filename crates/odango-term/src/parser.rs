@@ -12,6 +12,9 @@ pub const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_BYTES: usize = 1 << 20;
+/// DCS / APC payloads (Sixel images, Kitty graphics chunks) longer than this
+/// are dropped.
+const MAX_STRING_BYTES: usize = 64 << 20;
 
 /// CSI parameters: up to [`MAX_PARAMS`] values grouped into parameters with
 /// colon-separated subparameters (`38:2::r:g:b`).
@@ -111,6 +114,11 @@ pub trait Handler {
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char);
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8);
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool);
+    /// A complete DCS (`kind == b'P'`) or APC (`kind == b'_'`) string, without
+    /// the introducer and the terminator. DCS parameters are left in `data`.
+    fn string_dispatch(&mut self, kind: u8, data: &[u8]) {
+        let _ = (kind, data);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +131,10 @@ enum State {
     CsiIntermediate,
     CsiIgnore,
     OscString,
-    /// DCS, SOS, PM and APC strings: ignored until terminated.
+    /// SOS and PM strings (and oversized DCS / APC): ignored until terminated.
     IgnoredString,
+    /// DCS and APC strings: collected and handed to `string_dispatch`.
+    CollectString,
 }
 
 pub struct Parser {
@@ -137,6 +147,9 @@ pub struct Parser {
     osc: Vec<u8>,
     osc_bounds: [usize; MAX_OSC_PARAMS],
     osc_params: usize,
+    /// The DCS / APC string being collected and its introducer.
+    string: Vec<u8>,
+    string_kind: u8,
     /// Incomplete UTF-8 sequence carried over between `advance` calls.
     utf8: [u8; 4],
     utf8_len: u8,
@@ -160,6 +173,8 @@ impl Parser {
             w.usize(b);
         }
         w.usize(self.osc_params);
+        w.bytes(&self.string);
+        w.u8(self.string_kind);
         w.bytes(&self.utf8);
         w.u8(self.utf8_len);
     }
@@ -177,6 +192,7 @@ impl Parser {
             CsiIgnore,
             OscString,
             IgnoredString,
+            CollectString,
         ]
         .into_iter()
         .find(|s| *s as u8 == tag)?;
@@ -200,11 +216,14 @@ impl Parser {
             *b = r.usize()?;
         }
         let osc_params = r.usize()?;
+        let string = r.bytes()?.to_vec();
+        let string_kind = r.u8()?;
         let utf8 = r.bytes()?.try_into().ok()?;
         let utf8_len = r.u8()?;
         if intermediate_len > MAX_INTERMEDIATES
             || osc_params >= MAX_OSC_PARAMS
             || utf8_len > 4
+            || string.len() > MAX_STRING_BYTES
             // Only the bounds of the OSC being read count (the others are
             // stale), and they must split it in order.
             || !osc_bounds[..osc_params].is_sorted()
@@ -222,6 +241,8 @@ impl Parser {
             osc,
             osc_bounds,
             osc_params,
+            string,
+            string_kind,
             utf8,
             utf8_len,
         })
@@ -246,6 +267,8 @@ impl Parser {
             osc: Vec::new(),
             osc_bounds: [0; MAX_OSC_PARAMS],
             osc_params: 0,
+            string: Vec::new(),
+            string_kind: 0,
             utf8: [0; 4],
             utf8_len: 0,
         }
@@ -255,8 +278,7 @@ impl Parser {
         let mut i = 0;
         while i < bytes.len() {
             if self.state != State::Ground {
-                self.advance_byte(h, bytes[i]);
-                i += 1;
+                i += self.advance_byte(h, &bytes[i..]);
                 continue;
             }
             if self.utf8_len > 0 {
@@ -455,24 +477,66 @@ impl Parser {
         h.osc_dispatch(&slices[..n], bell_terminated);
     }
 
+    /// DCS / APC data (images): everything up to a terminator at once.
+    /// Returns the bytes taken.
+    #[cold]
+    #[inline(never)]
+    fn collect_string(&mut self, rest: &[u8]) -> usize {
+        let n = rest
+            .iter()
+            .position(|&b| matches!(b, 0x1b | 0x18 | 0x1a))
+            .unwrap_or(rest.len());
+        if self.string.len() + n > MAX_STRING_BYTES {
+            self.string = Vec::new();
+            self.state = State::IgnoredString;
+        } else {
+            self.string.extend_from_slice(&rest[..n]);
+        }
+        n
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn string_end<H: Handler>(&mut self, h: &mut H) {
+        let data = std::mem::take(&mut self.string);
+        h.string_dispatch(self.string_kind, &data);
+        // Keep the allocation unless it was image-sized.
+        if data.capacity() <= 1 << 16 {
+            self.string = data;
+            self.string.clear();
+        }
+    }
+
     /// The slow path: one byte through the state machine (non-ground states).
-    fn advance_byte<H: Handler>(&mut self, h: &mut H, b: u8) {
+    /// Takes `bytes[0]` (DCS / APC data: up to the terminator) and returns
+    /// how many bytes it took. Inlined into `advance` (escape-heavy output
+    /// spends most time here).
+    #[inline(always)]
+    fn advance_byte<H: Handler>(&mut self, h: &mut H, bytes: &[u8]) -> usize {
+        let b = bytes[0];
         // Transitions from any state.
         match b {
             0x18 | 0x1a => {
                 if self.state == State::OscString {
                     self.osc_end(h, false);
                 }
+                // A cancelled DCS / APC is dropped.
+                if self.state == State::CollectString {
+                    self.string = Vec::new();
+                }
                 h.execute(b);
                 self.state = State::Ground;
-                return;
+                return 1;
             }
             0x1b => {
                 if self.state == State::OscString {
                     self.osc_end(h, false);
                 }
+                if self.state == State::CollectString {
+                    self.string_end(h);
+                }
                 self.enter_escape();
-                return;
+                return 1;
             }
             _ => {}
         }
@@ -487,7 +551,12 @@ impl Parser {
                 }
                 b'[' => self.enter_csi(),
                 b']' => self.osc_start(),
-                b'P' | b'X' | b'^' | b'_' => self.state = State::IgnoredString,
+                b'P' | b'_' => {
+                    self.state = State::CollectString;
+                    self.string_kind = b;
+                    self.string.clear();
+                }
+                b'X' | b'^' => self.state = State::IgnoredString,
                 0x30..=0x7e => {
                     h.esc_dispatch(
                         &self.intermediates[..self.intermediate_len],
@@ -560,7 +629,9 @@ impl Parser {
                 _ => self.osc_put(b),
             },
             State::IgnoredString => {}
+            State::CollectString => return self.collect_string(bytes),
         }
+        1
     }
 }
 

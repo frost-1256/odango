@@ -8,4 +8,5 @@ rust-version.workspace = true
 
 [dependencies]
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+toml_edit = "0.25"
 rustix = { version = "1.1.6", features = ["fs", "event", "process"] }

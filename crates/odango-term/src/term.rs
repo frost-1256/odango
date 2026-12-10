@@ -156,14 +156,14 @@ pub(crate) struct State {
     saved_primary: Option<(Grid, Cursor)>,
     pub(crate) cursor: Cursor,
     saved_cursor: Option<Cursor>,
-    modes: Modes,
+    pub(crate) modes: Modes,
     scroll_top: usize,
     scroll_bottom: usize,
     tabs: Vec<bool>,
     title: Option<String>,
     title_changed: bool,
     /// Bytes to send back to the application (DSR / DA replies).
-    responses: Vec<u8>,
+    pub(crate) responses: Vec<u8>,
     pub(crate) display_offset: usize,
     pub(crate) dirty: bool,
     pub(crate) selection: Option<Selection>,
@@ -192,6 +192,12 @@ pub(crate) struct State {
     clipboard: Vec<ClipboardRequest>,
     bell: bool,
     cwd: Option<String>,
+    /// Images of the primary and alternate screens (`graphics.rs`).
+    pub(crate) graphics: [crate::graphics::Graphics; 2],
+    /// A Kitty image arriving in chunks.
+    pub(crate) upload: Option<crate::graphics::Upload>,
+    /// Size of a cell in pixels (images, size reports).
+    pub(crate) cell_px: (u32, u32),
 }
 
 fn save_cursor(w: &mut crate::snapshot::W, c: &Cursor) {
@@ -345,6 +351,15 @@ impl State {
             w.0.extend_from_slice(rgb);
         }
         w.opt_str(self.cwd.as_deref());
+        for g in &self.graphics {
+            g.save(w);
+        }
+        w.bool(self.upload.is_some());
+        if let Some(u) = &self.upload {
+            u.save(w);
+        }
+        w.u32(self.cell_px.0);
+        w.u32(self.cell_px.1);
     }
 
     pub(crate) fn load(r: &mut crate::snapshot::R) -> Option<Self> {
@@ -400,6 +415,16 @@ impl State {
             *c = [r.u8()?, r.u8()?, r.u8()?];
         }
         let cwd = r.opt_string()?;
+        let graphics = [
+            crate::graphics::Graphics::load(r)?,
+            crate::graphics::Graphics::load(r)?,
+        ];
+        let upload = if r.bool()? {
+            Some(crate::graphics::Upload::load(r)?)
+        } else {
+            None
+        };
+        let cell_px = (r.u32()?, r.u32()?);
         // The rest of the code relies on these shapes.
         let shape_ok = |g: &Grid| g.cols == cols && g.rows.len() == rows;
         let fits = |c: &Cursor| c.x < cols.max(1) && c.y < rows;
@@ -449,6 +474,9 @@ impl State {
             clipboard: Vec::new(),
             bell: false,
             cwd,
+            graphics,
+            upload,
+            cell_px,
         })
     }
 }
@@ -498,6 +526,9 @@ impl Term {
                 clipboard: Vec::new(),
                 bell: false,
                 cwd: None,
+                graphics: Default::default(),
+                upload: None,
+                cell_px: (8, 16),
             },
         }
     }
@@ -765,7 +796,7 @@ impl State {
         }
     }
 
-    fn linefeed(&mut self) {
+    pub(crate) fn linefeed(&mut self) {
         self.cursor.wrap_pending = false;
         if self.cursor.y == self.scroll_bottom {
             self.scroll_up(1);
@@ -1157,8 +1188,10 @@ impl State {
                 for r in 0..self.rows {
                     self.row_mut(r).reset(blank);
                 }
+                self.clear_images(true, false);
             }
             3 => {
+                self.clear_images(false, true);
                 self.grid.scrollback.clear();
                 self.display_offset = 0;
                 self.selection = None;
@@ -1227,6 +1260,7 @@ impl State {
             return;
         }
         if on {
+            self.graphics[1] = Default::default();
             let alt = Grid::new(self.cols, self.rows, 0);
             let primary = std::mem::replace(&mut self.grid, alt);
             self.saved_primary = Some((primary, self.cursor));
@@ -1751,8 +1785,40 @@ impl Handler for State {
                 }
             }
             ('c', 0, 0) => {
-                // DA1: VT220 with ANSI color.
-                self.responses.extend_from_slice(b"\x1b[?62;22c");
+                // DA1: VT220 with Sixel graphics and ANSI color.
+                self.responses.extend_from_slice(b"\x1b[?62;4;22c");
+            }
+            ('t', 0, 0) => {
+                // Window manipulation: only the size reports.
+                let (cw, ch) = self.cell_px;
+                let reply = match args.first().copied().unwrap_or(0) {
+                    14 => format!(
+                        "\x1b[4;{};{}t",
+                        self.rows as u32 * ch,
+                        self.cols as u32 * cw
+                    ),
+                    16 => format!("\x1b[6;{ch};{cw}t"),
+                    18 => format!("\x1b[8;{};{}t", self.rows, self.cols),
+                    _ => return,
+                };
+                self.responses.extend_from_slice(reply.as_bytes());
+                return;
+            }
+            ('S', b'?', 0) => {
+                // XTSMGRAPHICS: Sixel color registers and geometry.
+                let (cw, ch) = self.cell_px;
+                let reply = match (args.first().copied(), args.get(1).copied()) {
+                    (Some(1), Some(1 | 4)) => "\x1b[?1;0;256S".to_owned(),
+                    (Some(2), Some(1 | 4)) => format!(
+                        "\x1b[?2;0;{};{}S",
+                        self.cols as u32 * cw,
+                        self.rows as u32 * ch
+                    ),
+                    (Some(item), _) => format!("\x1b[?{item};1;0S"),
+                    _ => return,
+                };
+                self.responses.extend_from_slice(reply.as_bytes());
+                return;
             }
             ('c', b'>', 0) => {
                 // DA2: "VT220", firmware version, no ROM cartridge.
@@ -1879,10 +1945,20 @@ impl Handler for State {
                 self.kitty_stacks = [Vec::new(), Vec::new()];
                 *self.color_overrides = [None; COLOR_COUNT];
                 self.selection = None;
+                self.graphics = Default::default();
+                self.upload = None;
             }
             _ => return,
         }
         self.dirty = true;
+    }
+
+    fn string_dispatch(&mut self, kind: u8, data: &[u8]) {
+        match (kind, data.first()) {
+            (b'_', Some(b'G')) => self.kitty_graphics(&data[1..]),
+            (b'P', _) => self.dcs(data),
+            _ => {}
+        }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {

@@ -16,7 +16,7 @@ use crate::grid::{Grid, Row};
 use crate::term::Term;
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 8] = b"odango\x01\x00";
+const MAGIC: &[u8; 8] = b"odango\x02\x00";
 
 #[derive(Default)]
 pub(crate) struct W(pub Vec<u8>);

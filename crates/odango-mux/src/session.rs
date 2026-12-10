@@ -218,13 +218,17 @@ impl Link {
                     notify(MuxEvent::Wakeup(pane));
                 }
             }
-            Msg::Resized { pane, cols, rows } => {
+            Msg::Resized {
+                pane,
+                cols,
+                rows,
+                cell,
+            } => {
                 if let Some(shared) = self.panes.lock().unwrap().get(&pane) {
-                    shared
-                        .term
-                        .lock()
-                        .unwrap()
-                        .resize(cols as usize, rows as usize);
+                    let mut term = shared.term.lock().unwrap();
+                    term.resize(cols as usize, rows as usize);
+                    term.set_cell_size(cell[0] as u32, cell[1] as u32);
+                    drop(term);
                     notify(MuxEvent::Wakeup(pane));
                 }
             }
@@ -441,7 +445,12 @@ pub fn serve(name: &str, opts: ServerOptions) -> io::Result<()> {
                 pane,
                 bytes: bytes.to_vec(),
             },
-            Tapped::Resized(cols, rows) => Msg::Resized { pane, cols, rows },
+            Tapped::Resized(cols, rows, cell) => Msg::Resized {
+                pane,
+                cols,
+                rows,
+                cell,
+            },
         };
         tap_subs.lock().unwrap().send(pane, &msg.encode().into());
     });

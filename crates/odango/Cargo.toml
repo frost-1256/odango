@@ -30,9 +30,11 @@ getrandom = "0.4.4"
 # Pre-loading the EGL vendor library (src/gl.rs `warm_up`).
 libloading = "0.8.9"
 # Pinning the GL thread to performance cores during startup.
-rustix = { version = "1.1.6", features = ["thread", "fs", "event", "termios", "stdio"] }
+rustix = { version = "1.1.6", features = ["thread", "fs", "event", "termios", "stdio", "process"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["allow-unsafe-code", "dl-libxcb"] }
 smithay-clipboard = "=0.7.2"
+# Cursor placement in the settings TUI (CJK paths and font names are wide).
+unicode-width = "0.2.3"
 # Background blur on compositors with ext-background-effect-v1 (niri), on
 # winit's own Wayland connection (src/blur.rs).
 wayland-client = "0.31.15"

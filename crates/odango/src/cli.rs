@@ -10,8 +10,13 @@ pub const USAGE: &str = "\
 usage:
   odango                       open a window
   odango -s NAME               open a window on session NAME (started if needed)
+  odango --dropdown            open a dropdown window (Quake style)
+  odango quake [NAME]          toggle the dropdown window: close it if it is
+                               open, else open it (the shell keeps running in
+                               session NAME, \"quake\" by default)
   odango attach [NAME]         session NAME in this terminal (Ctrl+\\ d detaches)
   odango ls                    list the running sessions
+  odango settings              edit the config file in a full-screen TUI
   odango cli [-s NAME] COMMAND control a session:
       list                     tabs and panes
       send-text [-p PANE] TEXT type TEXT into a pane
@@ -50,6 +55,8 @@ pub fn run(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
             Ok(())
         }
         "cli" => cli(&args[1..]),
+        "settings" | "config" => crate::settings::run(),
+        "quake" => quake(args.get(1).map_or("quake", String::as_str)),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
@@ -68,6 +75,44 @@ fn server(name: &str) -> Result<(), Box<dyn Error>> {
             shell: config.shell.map(Into::into),
         },
     )?;
+    Ok(())
+}
+
+/// The pid file through which `odango quake` finds the open dropdown.
+pub(crate) fn quake_pid_file(name: &str) -> std::path::PathBuf {
+    session::socket_dir().join(format!("quake-{name}.pid"))
+}
+
+/// Whether `pid` is the dropdown window (not some reused pid).
+fn is_dropdown(pid: u32) -> bool {
+    let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    cmdline.split('\0').any(|a| a == "--dropdown")
+}
+
+/// Toggle the dropdown window: close it if it is open, else open one. The
+/// shell keeps running in session `name` between toggles (the window only
+/// attaches to it, like any `odango -s` window).
+fn quake(name: &str) -> Result<(), Box<dyn Error>> {
+    let name = check_name(name)?;
+    let pid_file = quake_pid_file(name);
+    if let Ok(text) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = text.trim().parse::<u32>()
+        && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+        && is_dropdown(pid.as_raw_pid() as u32)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        return Ok(());
+    }
+    // Not open: open it (the session server is started by the window itself).
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .arg("--dropdown")
+        .arg("-s")
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
     Ok(())
 }
 
@@ -119,4 +164,21 @@ fn cli(args: &[String]) -> Result<(), Box<dyn Error>> {
     let out = session::command(&name, request)?;
     print!("{out}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quake_pid_file_names() {
+        let file = quake_pid_file("quake").to_string_lossy().into_owned();
+        assert!(file.ends_with("/quake-quake.pid"), "{file}");
+    }
+
+    #[test]
+    fn our_own_process_is_not_the_dropdown() {
+        // This test process has no `--dropdown` in its command line.
+        assert!(!is_dropdown(std::process::id()));
+    }
 }

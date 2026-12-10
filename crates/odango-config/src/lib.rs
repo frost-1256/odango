@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub mod appearance;
 mod dbus;
+pub mod edit;
 pub mod keys;
 pub mod notify;
 pub mod themes;
@@ -128,6 +129,15 @@ pub struct Config {
     pub inactive_pane_dim: f32,
     /// Animate the cursor, scrolling and pane layout changes.
     pub animation: bool,
+    /// Post-processing shader (GLSL with a Shadertoy-style `mainImage`);
+    /// relative paths are relative to the config file's directory.
+    pub custom_shader: Option<PathBuf>,
+    /// Redraw continuously while a custom shader is set, for shaders that
+    /// animate with `iTime` (costs a frame per vsync).
+    pub custom_shader_animation: bool,
+    /// Height of a dropdown window (`--dropdown`, `odango quake`) as a
+    /// fraction of the screen.
+    pub dropdown_height: f32,
     pub keys: keys::Keybindings,
 }
 
@@ -150,6 +160,9 @@ impl Default for Config {
             background_blur: false,
             inactive_pane_dim: 0.2,
             animation: true,
+            custom_shader: None,
+            custom_shader_animation: false,
+            dropdown_height: 0.5,
             keys: keys::Keybindings::default(),
         }
     }
@@ -215,7 +228,11 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        Self::parse(&text).map(Some)
+        let (mut c, w) = Self::parse(&text)?;
+        if let Some(shader) = &c.custom_shader {
+            c.custom_shader = Some(resolve_path(&shader.to_string_lossy(), path));
+        }
+        Ok(Some((c, w)))
     }
 
     /// Parse config file text over the defaults. Unknown keys and bad values
@@ -275,6 +292,21 @@ impl Config {
                     &mut w,
                 ),
                 "animation" => set(&mut c.animation, value.as_bool(), key, &mut w),
+                "custom_shader" => match value.as_str() {
+                    Some("") => c.custom_shader = None,
+                    // Resolved against the file's directory in `read`.
+                    Some(p) => c.custom_shader = Some(PathBuf::from(p)),
+                    None => w.push("`custom_shader` must be a path".into()),
+                },
+                "custom_shader_animation" => {
+                    set(&mut c.custom_shader_animation, value.as_bool(), key, &mut w)
+                }
+                "dropdown_height" => set(
+                    &mut c.dropdown_height,
+                    number(value, 0.1..=1.0),
+                    key,
+                    &mut w,
+                ),
                 "keys" => match value.as_table() {
                     Some(t) => c.keys.parse(t, &mut w),
                     None => w.push("`keys` must be a table".into()),
@@ -468,15 +500,50 @@ fn color(v: &toml::Value) -> Option<Rgb> {
     }
 }
 
+/// `~/x` from the home directory, `x` from the config file's directory.
+fn resolve_path(p: &str, config: &Path) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    let p = PathBuf::from(p);
+    if p.is_absolute() {
+        return p;
+    }
+    config.parent().map_or(p.clone(), |dir| dir.join(&p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_paths() {
+        let cfg = Path::new("/home/me/.config/odango/config.toml");
+        assert_eq!(
+            resolve_path("shaders/crt.glsl", cfg),
+            Path::new("/home/me/.config/odango/shaders/crt.glsl")
+        );
+        assert_eq!(resolve_path("/x.glsl", cfg), Path::new("/x.glsl"));
+    }
 
     #[test]
     fn empty_file_is_the_defaults() {
         let (c, w) = Config::parse("").unwrap();
         assert!(w.is_empty());
         assert_eq!(c.font_size, Config::default().font_size);
+    }
+
+    #[test]
+    fn dropdown_height() {
+        let (c, w) = Config::parse("dropdown_height = 0.75").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(c.dropdown_height, 0.75);
+        // Out of range warns and keeps the default.
+        let (c, w) = Config::parse("dropdown_height = 0").unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(c.dropdown_height, Config::default().dropdown_height);
     }
 
     #[test]

@@ -68,6 +68,7 @@
 | | ドロップダウン表示 (Quake 風)、ウィンドウ単位のテーマ切り替え | M7 |
 | **設定** | TOML、ホットリロード、同梱テーマ多数、light / dark の自動切り替え | M2 |
 | | 外部制御 API (`odango cli`: ペイン一覧、テキスト送信、分割など) | M6 |
+| | TUI の設定画面 (`odango settings`、コメントを保ったまま保存) | M7 |
 | **見た目** | 透過 / ブラー、余白、非アクティブなペインを暗くする | M5 |
 | | カーソル・スクロール・ペイン操作のアニメーション | M5 |
 | | カスタムシェーダ (後処理の GLSL を設定で指定) | M7 |
@@ -398,7 +399,8 @@ Session ─┬─ Tab ─── Layout (二分木) ─┬─ Pane ─ Terminal (
    リガチャ、書記素クラスタ。PGO + BOLT のビルドもここで導入する
 6. **M5 お洒落** ✅ (§8.5): 透過 / ブラー、アニメーション、テーマ、コピーモード
 7. **M6 セッション** ✅ (§8.6): `odango-server`、detach / attach、プロトコル、TUI クライアント、`odango cli`
-8. **M7 拡張** ← *次はここ*: 画像 (Kitty graphics / Sixel)、カスタムシェーダ、ドロップダウン表示、macOS 対応
+8. **M7 拡張** ✅ (§8.7): 画像 (Kitty graphics / Sixel)、カスタムシェーダ、ドロップダウン表示、
+   ウィンドウ単位のテーマ切り替え (M5 の仕組みで達成)。macOS は環境がないため未対応
 
 どのマイルストーンでも §2 の数値目標を満たした状態で次に進む (後でまとめて高速化はしない)。
 
@@ -772,6 +774,99 @@ odango cli -s work capture -p 2
 - サーバとクライアントは同じビルドである必要がある (バージョンが違うと接続を断る)。
 - TUI からの OSC 52 (クリップボード) と通知は外側の端末に転送していない。
 
+### 8.7 M7 の結果 (2026-12-11 完了)
+
+| 項目 | 内容 |
+| --- | --- |
+| Kitty graphics | `APC G…ST`。パーサが APC / DCS を終端子まで一括で集めてから端末に渡す (長さ上限あり、SOS / PM は無視)。`a=t/T/q` (送信 / 送信+表示 / 問い合わせのみ)、`a=p` (id または番号で配置)、`a=d` (削除)。それ以外の操作は `EINVAL:unsupported action` と応答。`t=d/s/f/t` (直接 / 共有メモリ / ファイル / 一時ファイル)、`f=32/24/PNG`、zlib 圧縮、`m=1` のチャンク分割、`q=1/2` の静粛レベルに対応。配置はセル / ピクセル単位で、`z` でテキストの下 / 上、元画像の一部 (`s/w/h`) も切り出せる。応答は `_Gi=<id>,I=<番号>,p=<配置>;OK/ERR` |
+| Sixel | `DCS P;P;P q…ST` をデコード (パレットは RGB / HLS、raster 属性)。xterm 互換にカーソルは画像の最後の行の直後に進む。DA1 は Sixel 対応を広告する |
+| メモリ | 画像データは画面 (通常 / 代替) ごとに持ち、320 MB 上限で LRU 管理 (配置を持たないものから追い出す)。1 辺 10,000 px、ファイルは 400 MB まで |
+| 描画 | 画像は RGBA テクスチャとして GPU に置き、テキストの下 / 上にクアッドで描く (ペインでクリップ)。セル寸法は Mux とセッションプロトコルにも流すので、リモートのクライアントでも同じ位置・大きさになる |
+| スナップショット | デコード済みの RGBA と配置ごとスナップショットに含む。attach したクライアントに画像ごと渡る |
+| カスタムシェーダ | `custom_shader` (設定ファイルのあるディレクトリからの相対パス)。Shadertoy と同じ `void mainImage(out vec4 fragColor, in vec2 fragCoord)` を書く。`iChannel0` (フレーム、premultiplied alpha)、`iResolution`、`iTime`、`iTimeDelta`、`iFrame`、`iDate`、`iChannelResolution` を渡す (`iMouse` は常に 0)。フレームを一度テクスチャに描き、全画面を 1 パスで後処理してから出す |
+| シェーダの切り替え | 設定のホットリロードでその場で切り替わる (再起動不要)。GLSL のコンパイルエラーは stderr にログが出て**前のシェーダのまま**。`""` で解除 |
+| シェーダのアニメーション | `custom_shader_animation = true` で `iTime` のために vsync ごとに再描画する (`false` なら静止画のままなのでアイドル CPU は 0 のまま) |
+| ドロップダウン | `odango quake [NAME]` でトグル: 開いていなければ `odango --dropdown -s NAME` を起動し、開いていれば閉じる (`$XDG_RUNTIME_DIR/odango/quake-NAME.pid` で特定)。シェルは M6 のセッションサーバで動き続けるので、開き直しても前の内容が戻る。`--dropdown` のウィンドウは飾りなし・app_id `odango-dropdown`・画面の全幅 × `dropdown_height` (既定 0.5) |
+| ウィンドウ単位のテーマ | M5 のコマンドパレットの「Theme: …」(プレビュー → Enter で確定、メモリ内のみ) はプロセス単位 = ウィンドウ単位で、複数ウィンドウで別々のテーマが使える。M7 で追加実装は不要と判断 |
+
+設計メモ (ドロップダウン): Wayland ではクライアントは自分の位置を決められず、winit はウィンドウの
+非表示 / 再表示もできない (`set_visible` が no-op)。そのためトグルは「閉じて開き直す」方式にした
+(起動が 22 ms なので体感は一瞬)。フロート化と位置はコンポジタのウィンドウルールで (niri では):
+
+```kdl
+window-rule {
+    match app-id="^odango-dropdown$"
+    open-floating true
+    default-floating-position x=0.0 y=0.0 relative-to="top-left"
+}
+binds { Mod+T { spawn "odango" "quake"; } }
+```
+
+計測:
+
+| 項目 | 結果 |
+| --- | --- |
+| 起動 → 最初のフレーム | M6 のビルドと交互に 31 回ずつ計測して中央値 22.1 → 22.5 ms (負荷による揺れの範囲、目標 30 ms 未満) |
+| スループット (`scripts/bench-compare.sh origin/main`) | ascii +0.0%、colors +3.0%、tui +1.0%、unicode −2.0% (しきい値 10% 以内) |
+| パーサの命令数 (callgrind、前セッション) | エスケープの多い入力で +0.6〜+0.8% (DCS / APC の収集分岐)。プレーンテキストのファストパスは不変 |
+| メモリ (PSS、通常のウィンドウ 1 ペイン) | 44.5 MB (M6 と同じ。画像・シェーダなしのアイドル状態) |
+| アイドル時 CPU | 画像を表示したまま 10 秒で 0 tick。シェーダのアニメーション中は vsync ごとに描く (設定で切れる) |
+
+確認の方法:
+
+- **画像** (実際のウィンドウ、スクリーンショットのピクセルを検査): Sixel (`printf` で 40×24 px の赤)
+  がプロンプト位置にそのまま出た。Kitty (`_Ga=T,f=32,i=7` で 20×40 px の半透明赤) は背景との合成結果が
+  (142,13,16) と、premultiplied alpha の計算 (128 + 29×0.5) に一致した。chafa の Kitty / Sixel 出力も
+  一通り見た (前セッション、Sixel 後の空行も直した状態)。スナップショットのテストで画像ごと往復すること、
+  チャンク、PNG、zlib、`t=f` の一時ファイル、削除、配置のスクロール追従も単体テストで担保
+- **カスタムシェーダ** (起動時と設定の書き換えの両方): 色かぶせ + `iTime` の波 → 背景が (29,26,33) →
+  (26,26,36) (tint 0.9/1.0/1.1) になり、テキストの縁が 0.5 秒で 6379 px 動く。`custom_shader_animation = false`
+  で 0 px (静止)。全面赤への差し替えは再起動なしで効いた (画面の 92.9% が赤)。壊した GLSL では
+  stderr にコンパイルログ (`odango: custom shader: 0:2(26): error: …`) が出て前のシェーダのまま。
+  `custom_shader = ""` で元の背景に戻った
+- **ドロップダウン**: `odango quake` で開く (niri で app_id `odango-dropdown` と要求サイズ 1920×600 を確認) →
+  ペインに入力 → `odango quake` で閉じる (ウィンドウと GUI プロセスが消え、`odango ls` にセッションが残り、
+  `odango cli -s quake capture` に入力した内容が見える) → もう一度 `odango quake` で開き、同じ内容が
+  復元されることを `capture` とスクリーンショットで確認。niri の `toggle-window-floating` を実行すると
+  1920 全幅 × 上端の帯になり、上のウィンドウルールと同じ状態になることを確認した
+  (ユーザーの niri 設定は変更していない)。ウィンドウを閉じたとき pid ファイルは自分の pid なら消える
+- **テスト**: 113 件 (+2 skipped) すべて成功。clippy (`-D warnings`)、`cargo fmt --check`、`nix build`、
+  `nix flake check` も通る
+
+未確認・持ち越し:
+
+- macOS 対応はしていない (手元に環境がなくビルドも実行も確認できない)。
+- Kitty のアニメーション系の操作 (`a=f/c` など) は `EINVAL` と応答するだけ (実装していない)。
+- 画像の `t=s` (共有メモリ) は単体テストで読み取りを確認したが、実際のアプリ (kitty 自身など) での
+  動作確認まではしていない。chafa は `t=d` を使う。
+- ドロップダウンの位置・フロートはコンポジタ設定しだい (Wayland の制約)。X11 では `with_position` で
+  画面左上に置くが、実際の WM での見え方は確認していない。
+
+### 8.8 設定画面 (2026-12-11、追加機能)
+
+`odango settings` (別名 `odango config`) で、設定ファイルを端末内の全画面 UI で編集できる。
+保存するとファイルを書き、起動中の odango はホットリロードで即座に反映するので、
+ペインの中で開くとライブの調整パネルになる。
+
+| 項目 | 内容 |
+| --- | --- |
+| 画面 | 代替画面に、外観 / 端末 / ウィンドウの 3 節。テーマは背景・前景・カーソル・ANSI の見本つき。選択行は選択色で全面を塗る |
+| 操作 | `↑`/`↓` または `j`/`k` で移動、`←`/`→` または `h`/`l` で値の変更、Space で切り替え、Enter でテキスト編集 / テーマの切り替え、PgUp/PgDn、Home/End、Tab/Shift+Tab で節の移動。`s` (Ctrl+S) 保存、`r` 再読み込み、`?` ヘルプ、`q` (Ctrl+C) 終了。未保存のまま終了すると確認する |
+| 編集できる値 | `theme`、`font_family`、`font_features`、`font_size`、`padding`、`background_opacity`、`background_blur`、`inactive_pane_dim`、`animation`、`custom_shader`、`custom_shader_animation`、`shell`、`scroll_lines`、`cursor_blink`、`confirm_close`、`shell_integration`、`notify_command_seconds`、`dropdown_height` |
+| 保存 | `toml_edit` でファイルをその場で編集するので、コメント・キーの順序・設定画面が知らないキー (`[colors]`、`[keys]` など) はそのまま残る。値の行内コメント (`font_size = 14 # points`) も残す。テキストを空にするとキーを消して既定値に戻す |
+| テーマ | 選択中のテーマで画面自体の色も変わる (プレビュー)。`theme = { dark = …, light = … }` の組は壊さないよう、画面からは変更しない (ファイルで編集する) |
+| 安全 | 一時ファイル + rename で原子的に書き、起動中の odango が書きかけを読まない。シンボリックリンク (dotfiles / home-manager) はリンクのまま、実体を書いてからリンクを作り直す (設定ディレクトリの監視が反応する)。壊れた TOML は読み込みを拒否して、保存で壊さない。Nix ストアなど書き込めない実体はエラーを表示するだけ |
+| 制限 | `[colors]` と `[keys]` の個別編集、マウス操作、保存前のライブプレビュー (テーマの色見本以外) はない。環境変数 (`ODANGO_FONT` など) は編集対象外 (ファイルの値だけを扱う) |
+
+確認の方法: 単体テストで、値の変更と範囲の clamp、テキストとリストの編集、テーマの循環、
+コメントと `[colors]` / `[keys]` を保った保存、空にしたキーの削除、シンボリックリンクの維持、
+壊れたファイルの拒否を確かめた。tmux の中で実際に動かし、画面の描画、矢印での値の変更、
+テキスト編集 (Ctrl+U、長いパスは末尾を見せる横スクロール)、テーマの組のロック、リサイズ、
+ヘルプ、未保存で終了するときの確認、保存後のファイルを確認した。実行中のウィンドウ
+(`ODANGO_CONFIG` つき) と同じファイルを設定画面で `odango` → `odango-light` に変えて保存し、
+スクリーンショットのウィンドウ部分がすべて暗色 (237,653 サンプル) からすべて明色 (同じ 237,653) に
+変わることを確かめた。
+
 ## 9. 開発ワークフロー
 
 ```sh
@@ -779,6 +874,7 @@ direnv allow            # もしくは nix develop
 cargo run               # 開発ビルド (リンカは mold)
 ODANGO_TRACE_STARTUP=1 cargo run --release   # 起動時間を表示 (GL スレッドの各段階も)
 ODANGO_FONT="HackGen Console NF" ODANGO_FONT_SIZE=18 cargo run   # フォントの指定 (設定ファイルができるまで)
+odango settings         # 設定を TUI で編集 (保存で起動中のウィンドウに反映)
 cargo nextest run       # テスト (ODANGO_SIMD=scalar|portable|sse2|avx2 で段階を固定)
 scripts/bench.sh        # パーサ + Grid のスループット (全 SIMD 段階 + vte)
 scripts/bench-compare.sh origin/main   # 性能の悪化チェック
