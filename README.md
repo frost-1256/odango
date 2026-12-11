@@ -38,6 +38,8 @@ programs.odango = {
 設定とモジュールの詳細は `docs/DESIGN.md` の §8.11 (モジュール)、§8.16 (モジュールの許可) と §8.12 (Nix)。
 `odango modules` で入っているモジュールと許可の状態を確認できる。
 モジュールを書く (エージェントに書かせる) ときの仕様は `docs/MODULES.md`。
+例は `examples/modules/` の `git`、`hud`、`rainbow` (虹色のグロー枠、`Ctrl+Alt+R`)、
+`dvd` (跳ねる DVD ロゴ、`Ctrl+Alt+D`)、`boom` (打鍵ごとの爆発、`Ctrl+Alt+E`)。
 
 ## ライセンス
 

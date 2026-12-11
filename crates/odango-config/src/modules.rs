@@ -5,7 +5,7 @@
 //! # run = ["./main", "--x"]   # or the program and its arguments
 //! start = "lazy"              # "lazy" (on its first action) or "startup"
 //! events = ["command_finished", "pane_opened", "pane_closed", "focus_changed", "bell",
-//!           "title_changed", "copy", "resize"]
+//!           "title_changed", "copy", "resize", "key"]
 //! enabled = true
 //!
 //! [actions]                   # bindable as "<module>.<action>"
@@ -27,6 +27,7 @@ pub const EVENTS: &[&str] = &[
     "title_changed",
     "copy",
     "resize",
+    "key",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -217,13 +218,13 @@ mod tests {
     #[test]
     fn reads_a_manifest() {
         let (m, w) = manifest(
-            "run = \"python3 main.py\"\nevents = [\"bell\", \"nope\"]\n\
+            "run = \"python3 main.py\"\nevents = [\"bell\", \"key\", \"nope\"]\n\
              [actions]\nlazygit = \"Open lazygit\"\nstatus = \"Status\"\n",
         );
         let m = m.unwrap();
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(m.run, Run::Shell("python3 main.py".into()));
-        assert_eq!(m.events, ["bell"]);
+        assert_eq!(m.events, ["bell", "key"]);
         // Subscribing to events means starting with the window.
         assert!(m.startup);
         assert_eq!(m.actions[0], ("lazygit".into(), "Open lazygit".into()));

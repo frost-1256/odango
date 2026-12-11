@@ -19,8 +19,8 @@ use std::sync::mpsc;
 use odango_config::modules::{Manifest, Run};
 use serde_json::{Value, json};
 
-/// Protocol version, sent in the `start` event.
-pub const VERSION: u32 = 2;
+/// Protocol version, sent in the `start` event. 3 adds `key`.
+pub const VERSION: u32 = 3;
 
 /// A line from a module (`None`: it closed its output or exited).
 #[derive(Clone, Debug)]

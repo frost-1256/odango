@@ -416,8 +416,8 @@ pub struct Config {
     /// Height of a dropdown window (`--dropdown`, `odango quake`) as a
     /// fraction of the screen.
     pub dropdown_height: f32,
-    /// The keybinding preset (`odango`, `tmux`, `wezterm`, `kitty`) that
-    /// `[keys]` adjusts.
+    /// The keybinding preset (`odango`, `vim-like`, `tmux`, `wezterm`, `kitty`)
+    /// that `[keys]` adjusts.
     pub keybindings: String,
     pub keys: keys::Keybindings,
     /// Files merged in with `config_file` (watched for changes too).

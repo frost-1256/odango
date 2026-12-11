@@ -1519,6 +1519,7 @@ impl Gfx {
         };
 
         let scale = self.window.scale_factor() as f32;
+        let window_size = self.window.inner_size();
         let ch = self.fonts.metrics().height as f32;
         let cw = self.fonts.metrics().width as f32;
         let close_hover = self.tab_close_at(self.mouse.pos).map(|(i, _)| i);
@@ -1820,7 +1821,15 @@ impl Gfx {
                 };
                 for layer in module_layers.iter() {
                     let area = match layer.pane {
-                        None => window_area,
+                        None => match layer.bounds {
+                            overlay::Bounds::Content => window_area,
+                            overlay::Bounds::Window => overlay::Area {
+                                x: 0.0,
+                                y: 0.0,
+                                w: window_size.width as f32,
+                                h: window_size.height as f32,
+                            },
+                        },
                         Some(id) => match visible.iter().find(|v| v.0 == id) {
                             Some(&(_, r)) => overlay::Area {
                                 x: r.x,
@@ -2430,6 +2439,40 @@ impl Gfx {
         serde_json::json!({ "pane": id, "cwd": cwd })
     }
 
+    /// Tell modules about a key that reached the terminal, at a cursor
+    /// captured with the key's terminal modes (so normal keys take no extra
+    /// lock). `text` is the produced text, or None for keys like Backspace.
+    fn emit_key_at(&mut self, pane: PaneId, cursor: (usize, usize), key: &str, text: Option<&str>) {
+        if !self.modules.wants("key") {
+            return;
+        }
+        self.modules.emit(
+            "key",
+            serde_json::json!({
+                "pane": pane,
+                "cursor": [cursor.0, cursor.1],
+                "key": key,
+                "text": text,
+            }),
+        );
+    }
+
+    /// Tell modules about text committed by the IME.
+    fn emit_key(&mut self, text: &str) {
+        if text.is_empty() || !self.modules.wants("key") {
+            return;
+        }
+        let Some(id) = self.active_id() else { return };
+        let Some(cursor) = self.mux.pane(id).map(|p| {
+            let term = p.lock_term();
+            let c = term.cursor();
+            (c.x, c.y)
+        }) else {
+            return;
+        };
+        self.emit_key_at(id, cursor, "ime", Some(text));
+    }
+
     /// A message from a module. True when the window should close (it
     /// closed the last pane).
     fn module_message(&mut self, ev: modules::ModuleEvent, config: &Config) -> bool {
@@ -2594,11 +2637,22 @@ impl Gfx {
                     None | Some(Value::Null) => None,
                     Some(_) => Some(pane()?),
                 };
+                let bounds = match (pane, str_of("bounds")) {
+                    (Some(_), Some(_)) => {
+                        return Err("`bounds` cannot be used with `pane`".into());
+                    }
+                    (None, Some("window")) => overlay::Bounds::Window,
+                    (Some(_), None) | (None, Some("content") | None) => overlay::Bounds::Content,
+                    (None, Some(b)) => {
+                        return Err(format!("bounds `{b}`: content or window"));
+                    }
+                };
                 let z = m.get("z").and_then(Value::as_i64).unwrap_or(0) as i32;
                 let layer = overlay::Layer {
                     module: index,
                     name,
                     pane,
+                    bounds,
                     items,
                     expires: overlay::deadline(m.get("ms"), Instant::now()),
                     z,
@@ -3626,7 +3680,11 @@ impl Gfx {
         }
 
         let Some(pane) = self.active() else { return };
-        let modes = pane.lock_term().modes();
+        let (pane_id, modes, cursor) = {
+            let term = pane.lock_term();
+            let cursor = term.cursor();
+            (pane.id(), term.modes(), (cursor.x, cursor.y))
+        };
         let key = KeyInput {
             logical: event.logical_key.clone(),
             unmodified: event.key_without_modifiers(),
@@ -3646,6 +3704,9 @@ impl Gfx {
         };
         if let Some(bytes) = input::encode_key(&key, key_modes) {
             if pressed {
+                if let Some(name) = key_name(&event.key_without_modifiers()) {
+                    self.emit_key_at(pane_id, cursor, &name, event.text.as_deref());
+                }
                 self.write_input(&bytes);
             } else if let Some(pane) = self.active() {
                 // Releases (kitty protocol) don't scroll or reset the blink.
@@ -4466,6 +4527,7 @@ impl ApplicationHandler<UserEvent> for App {
                     gfx.edit_search(|s| s.query.push_str(&text));
                     return;
                 }
+                gfx.emit_key(&text);
                 gfx.write_input(text.as_bytes());
             }
             WindowEvent::Ime(Ime::Disabled) => {

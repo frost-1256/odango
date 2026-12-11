@@ -1,0 +1,6 @@
+run = "python3 main.py"
+start = "startup"
+events = ["resize"]
+
+[actions]
+toggle = "DVD: toggle"

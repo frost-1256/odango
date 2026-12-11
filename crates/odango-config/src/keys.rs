@@ -1,7 +1,7 @@
 //! Key bindings: terminal actions on key combinations.
 //!
 //! ```toml
-//! keybindings = "tmux"         # a preset: odango, tmux, wezterm, kitty
+//! keybindings = "tmux"         # a preset: odango, vim-like, tmux, wezterm, kitty
 //!
 //! [keys]                       # over the preset
 //! "ctrl+shift+t" = "new_tab"
@@ -321,7 +321,7 @@ impl KeyCombo {
 
 /// The keybinding presets (`keybindings = "…"`), named after where they
 /// come from.
-pub const PRESETS: &[&str] = &["odango", "tmux", "wezterm", "kitty"];
+pub const PRESETS: &[&str] = &["odango", "vim-like", "tmux", "wezterm", "kitty"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keybindings {
@@ -386,6 +386,49 @@ const ODANGO: &[(&str, Action)] = {
         ("ctrl+shift+alt+right", Resize(Dir::Right)),
         ("ctrl+shift+alt+up", Resize(Dir::Up)),
         ("ctrl+shift+alt+down", Resize(Dir::Down)),
+    ]
+};
+
+/// Vim-like: Ctrl+Shift for everything, hjkl for focus, Alt for resize.
+/// The terminal's own Ctrl+Shift+J/K/L are moved to U/D/O.
+const VIM: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("ctrl+shift+t", NewTab),
+        ("ctrl+shift+q", CloseTab),
+        ("ctrl+shift+w", ClosePane),
+        ("ctrl+tab", NextTab),
+        ("ctrl+shift+tab", PrevTab),
+        ("ctrl+pagedown", NextTab),
+        ("ctrl+pageup", PrevTab),
+        ("ctrl+shift+pageup", MoveTabLeft),
+        ("ctrl+shift+pagedown", MoveTabRight),
+        // hjkl, plus the arrow keys odango already uses.
+        ("ctrl+shift+h", Focus(Dir::Left)),
+        ("ctrl+shift+j", Focus(Dir::Down)),
+        ("ctrl+shift+k", Focus(Dir::Up)),
+        ("ctrl+shift+l", Focus(Dir::Right)),
+        ("ctrl+shift+left", Focus(Dir::Left)),
+        ("ctrl+shift+right", Focus(Dir::Right)),
+        ("ctrl+shift+up", Focus(Dir::Up)),
+        ("ctrl+shift+down", Focus(Dir::Down)),
+        ("ctrl+shift+alt+h", Resize(Dir::Left)),
+        ("ctrl+shift+alt+j", Resize(Dir::Down)),
+        ("ctrl+shift+alt+k", Resize(Dir::Up)),
+        ("ctrl+shift+alt+l", Resize(Dir::Right)),
+        ("ctrl+shift+alt+left", Resize(Dir::Left)),
+        ("ctrl+shift+alt+right", Resize(Dir::Right)),
+        ("ctrl+shift+alt+up", Resize(Dir::Up)),
+        ("ctrl+shift+alt+down", Resize(Dir::Down)),
+        ("ctrl+shift+[", PrevPane),
+        ("ctrl+shift+]", NextPane),
+        ("ctrl+shift+s", SplitDown),
+        ("ctrl+shift+\\", SplitRight),
+        ("ctrl+shift+z", ToggleZoom),
+        // The terminal actions that gave up j/k/l.
+        ("ctrl+shift+u", JumpPromptUp),
+        ("ctrl+shift+d", JumpPromptDown),
+        ("ctrl+shift+o", OpenUrl),
     ]
 };
 
@@ -516,6 +559,22 @@ impl Keybindings {
             "odango" => {
                 b.bindings = list(TERMINAL);
                 b.bindings.extend(list(ODANGO));
+                for n in 1..=9u8 {
+                    b.bindings
+                        .push((key(&format!("ctrl+shift+{n}")), Action::GotoTab(n)));
+                }
+            }
+            "vim-like" => {
+                b.bindings = list(TERMINAL);
+                // hjkl take over the terminal's J/K/L actions; U/D/O keep
+                // those actions available.
+                let freed = [
+                    key("ctrl+shift+j"),
+                    key("ctrl+shift+k"),
+                    key("ctrl+shift+l"),
+                ];
+                b.bindings.retain(|(k, _)| !freed.contains(k));
+                b.bindings.extend(list(VIM));
                 for n in 1..=9u8 {
                     b.bindings
                         .push((key(&format!("ctrl+shift+{n}")), Action::GotoTab(n)));
@@ -718,6 +777,32 @@ mod tests {
             kitty.lookup_sequence(&key("ctrl+shift+p"), &key("f")),
             Some(Action::QuickSelect)
         );
+        let vim = Keybindings::preset("vim-like").unwrap();
+        assert_eq!(
+            vim.lookup(&key("ctrl+shift+h")),
+            Some(Action::Focus(Dir::Left))
+        );
+        assert_eq!(
+            vim.lookup(&key("ctrl+shift+j")),
+            Some(Action::Focus(Dir::Down))
+        );
+        assert_eq!(
+            vim.lookup(&key("ctrl+shift+k")),
+            Some(Action::Focus(Dir::Up))
+        );
+        assert_eq!(
+            vim.lookup(&key("ctrl+shift+l")),
+            Some(Action::Focus(Dir::Right))
+        );
+        assert_eq!(
+            vim.lookup(&key("ctrl+shift+alt+l")),
+            Some(Action::Resize(Dir::Right))
+        );
+        assert_eq!(vim.lookup(&key("ctrl+shift+s")), Some(Action::SplitDown));
+        assert_eq!(vim.lookup(&key("ctrl+shift+\\")), Some(Action::SplitRight));
+        assert_eq!(vim.lookup(&key("ctrl+shift+u")), Some(Action::JumpPromptUp));
+        assert_eq!(vim.lookup(&key("ctrl+shift+o")), Some(Action::OpenUrl));
+        assert_eq!(vim.lookup(&key("ctrl+shift+c")), Some(Action::Copy));
     }
 
     #[test]

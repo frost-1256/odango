@@ -3,7 +3,7 @@
 A self-contained reference for writing an odango module. Everything here
 matches the implementation (`crates/odango/src/modules.rs`, `overlay.rs`,
 `main.rs` `module_command`); the design notes are `docs/DESIGN.md` §8.11,
-§8.15, §8.16. Protocol version: **2**.
+§8.15, §8.16. Protocol version: **3**.
 
 ## TL;DR
 
@@ -99,7 +99,7 @@ Every line is an object with either `event` or `reply`.
 
 | `event` | When | Fields |
 | --- | --- | --- |
-| `start` | First line of every run (always sent) | `version` (2), `module`, `session` (string or null) |
+| `start` | First line of every run (always sent) | `version` (3), `module`, `session` (string or null) |
 | `action` | One of its actions ran (palette, key, `action` command) (always sent) | `name`, `pane`, `cwd` (focused pane; `cwd` may be null) |
 | `command_finished` | A shell command finished (needs shell integration, OSC 133) | `pane`, `status` (exit code or null), `seconds` (float), `title` |
 | `pane_opened` | A pane was created | `pane` |
@@ -109,9 +109,16 @@ Every line is an object with either `event` or `reply`.
 | `title_changed` | A tab's own title changed (titles set by modules are not reported, so retitling on this event cannot loop) | `pane`, `title` |
 | `copy` | Text was copied | `text`, `primary` (bool: primary selection vs clipboard) |
 | `resize` | The window size changed | `width`, `height` (px), `cols`, `rows` (of the terminal area) |
+| `key` | A key press that reached the terminal. Shortcuts (config or module binds), paste and mouse actions do not fire it. An IME commit is one event with the whole committed string. | `pane`, `cursor` (`[col, row]` of the cell the key acts on), `key` (config name: `a`, `enter`, `backspace`, `left`, `f1`, …; `ime` for a commit), `text` (the produced text, or `null` for keys like Backspace) |
 
 Only `start` and `action` arrive without subscribing; everything else needs
-to be listed in `events`.
+to be listed in `events`. `key` arrives once per key press that reaches the
+terminal (repeats included), so Backspace, Enter, Tab and the arrows are
+reported too; it is not sent for shortcuts or paste, so a typing effect
+never fires for `Ctrl+Shift+C` or a mouse paste. It carries the text itself
+(`text` is null for non-text keys), so a module subscribed to `key` can read
+everything typed into a pane, including passwords: allow such a module only
+if you trust it (the approval dialog lists the events it asked for).
 
 ### Replies
 
@@ -187,7 +194,11 @@ same key just replaces it).
 - `layer`: name, default `"default"`. Drawing to an existing layer of the
   same module **replaces** it entirely (send the whole picture each time).
 - `pane`: attach to a pane (drawn only while that pane is visible, clipped to
-  it). Omit for the window's terminal area.
+  it). Omit for a window-wide layer.
+- `bounds`: where a layer without `pane` is placed: `"content"` (default, the
+  terminal area inside the padding and below the tab bar) or `"window"`
+  (the whole client window, padding and tab bar included). Cannot be
+  combined with `pane`; a pane layer is always clipped to its pane.
 - `z`: higher draws on top; equal `z` keeps creation order.
 - `ms`: remove automatically after this many milliseconds. Omit to keep it
   until cleared or the module stops.
@@ -229,9 +240,10 @@ Example (a badge in the focused pane's top-right corner):
 ]}
 ```
 
-(With `"pane"` omitted in `draw`, the layer belongs to the window area, not
-the focused pane. Pass `"pane": <id>` from `action` / `focus_changed` /
-`list` to stick to a pane.)
+(With `"pane"` omitted in `draw`, the layer belongs to the terminal content
+area, not the focused pane; use `"bounds": "window"` to reach the window
+edge. Pass `"pane": <id>` from `action` / `focus_changed` / `list` to stick
+to a pane.)
 
 ## Patterns
 
@@ -249,6 +261,15 @@ the focused pane. Pass `"pane": <id>` from `action` / `focus_changed` /
 - **Interactive UI**: use `popup` / `split` with a `command` that runs a
   TUI in a real pane; overlays are for display only (they do not take
   input).
+
+- **Animation**: redraw a layer on a timer, at most ~30 Hz. Keep the
+  picture to a few hundred items; odango parses it between frames and
+  replaces the layer. Get geometry from `get_layout` (on `resize`,
+  `focus_changed` and an occasional poll) rather than every frame, and stop
+  drawing (and `clear`) while the effect is off. `examples/modules/rainbow`
+  draws a hue-cycling five-ring glow border this way,
+  `examples/modules/dvd` a bouncing logo with five items per frame, and
+  `examples/modules/boom` a particle burst from each `key`.
 
 ## Limits (what modules cannot do)
 
@@ -272,5 +293,7 @@ the focused pane. Pass `"pane": <id>` from `action` / `focus_changed` /
    on the prompt (or run `odango modules allow <name>`). `odango modules`
    shows the state.
 
-See `examples/modules/git` (status, popup, actions) and
-`examples/modules/hud` (draw, toast, bind, get_layout).
+See `examples/modules/git` (status, popup, actions), `examples/modules/hud`
+(draw, toast, bind, get_layout), `examples/modules/rainbow` (an animated
+hue-cycling glow border), `examples/modules/dvd` (a bouncing logo) and
+`examples/modules/boom` (a particle burst on every `key`).

@@ -150,13 +150,23 @@ pub struct Item {
     alpha: f32,
 }
 
+/// Where a layer that is not attached to a pane is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bounds {
+    /// The terminal area: inside the padding and below the tab bar.
+    Content,
+    /// The whole client window, padding and tab bar included.
+    Window,
+}
+
 /// What one module drew under one name.
 pub struct Layer {
     pub module: usize,
     pub name: String,
     /// Placed in this pane (only drawn while it is on screen), else the
-    /// window's terminal area.
+    /// area chosen by `bounds`.
     pub pane: Option<PaneId>,
+    pub bounds: Bounds,
     pub items: Vec<Item>,
     pub expires: Option<Instant>,
     /// Higher draws later (over lower ones).
@@ -446,6 +456,7 @@ mod tests {
             module: 0,
             name: "t".into(),
             pane: None,
+            bounds: Bounds::Content,
             items,
             expires: None,
             z: 0,
@@ -473,6 +484,7 @@ mod tests {
             module: 0,
             name: "t".into(),
             pane: None,
+            bounds: Bounds::Content,
             items,
             expires: None,
             z: 0,

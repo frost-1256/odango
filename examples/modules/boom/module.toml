@@ -1,0 +1,6 @@
+run = "python3 main.py"
+start = "startup"
+events = ["key", "resize", "pane_closed"]
+
+[actions]
+toggle = "Explosions: toggle"

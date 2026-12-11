@@ -1712,7 +1712,7 @@ fn describe(key: &str) -> &'static str {
             "Height of the dropdown window (odango quake), as a share of the screen."
         }
         "keybindings" => {
-            "Key preset: odango, tmux (Ctrl+B prefix), wezterm, kitty. [keys] in the file adjusts it."
+            "Key preset: odango, vim-like (hjkl), tmux (Ctrl+B prefix), wezterm, kitty. [keys] in the file adjusts it."
         }
         _ => "",
     }
