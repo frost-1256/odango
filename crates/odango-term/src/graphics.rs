@@ -375,6 +375,9 @@ struct Stored {
     number: u32,
     /// For eviction: larger = used more recently.
     used: u64,
+    /// Kitty virtual placement (`U=1` with `c=`/`r=`): the cells the image
+    /// is fitted into for Unicode placeholders. (0, 0) = from the image size.
+    virt: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,9 +441,16 @@ impl Graphics {
                 image,
                 number,
                 used: self.tick,
+                virt: (0, 0),
             },
         );
         self.evict(id);
+    }
+
+    fn set_virtual(&mut self, id: u32, cols: u32, rows: u32) {
+        if let Some(s) = self.images.get_mut(&id) {
+            s.virt = (cols, rows);
+        }
     }
 
     fn remove_image(&mut self, id: u32, placements: bool) {
@@ -542,6 +552,9 @@ impl Graphics {
                     image,
                     number,
                     used,
+                    // Not saved (keeps the format): placeholders fall back
+                    // to the image's own size after a reattach.
+                    virt: (0, 0),
                 },
             );
         }
@@ -974,6 +987,7 @@ impl State {
                 let placeholders = cmd.placeholders;
                 self.graphics_mut().insert(id, number, image);
                 if placeholders {
+                    self.graphics_mut().set_virtual(id, cmd.cols, cmd.rows);
                     // The image itself changed; existing placeholder cells do
                     // not touch a row.
                     self.dirty = true;
@@ -992,6 +1006,14 @@ impl State {
                     self.graphics().by_number(cmd.number)
                 };
                 let result = match id {
+                    // A virtual placement: drawn where placeholder cells
+                    // refer to it, never at the cursor.
+                    Some(id) if cmd.placeholders => {
+                        cmd.id = id;
+                        self.graphics_mut().set_virtual(id, cmd.cols, cmd.rows);
+                        self.dirty = true;
+                        Ok(())
+                    }
                     Some(id) => {
                         cmd.id = id;
                         self.place(&cmd, id)
@@ -1191,15 +1213,61 @@ impl State {
             self.linefeed();
         }
         let top = self.cursor.y + 1 - rows.min(self.cursor.y + 1);
-        // The image replaces the text under it (drawn below the text, so
-        // later text shows on top, as on a VT340).
+        // The image replaces the text under it. Its cells are marked: text
+        // written or erased there later clears the mark and with it that
+        // cell's part of the image, as on a VT340 (see `Term::images`).
         let end = (col + cols).min(self.cols);
-        let blank = crate::cell::Cell::default();
+        let mut blank = crate::cell::Cell::default();
+        blank.flags.insert(Flags::SIXEL);
         for y in top..=self.cursor.y {
             let row = &mut self.grid.rows[y];
             for cell in &mut row.cells[col..end] {
                 *cell = blank;
             }
+            row.touch(end);
+        }
+        // Older Sixel images this one hides completely, or whose cells were
+        // all overwritten since: nothing of them can show any more.
+        let (line, first) = (self.abs_line(top), self.abs_line(0));
+        let rows_on_screen = self.rows;
+        let gone: Vec<Placement> = self
+            .graphics()
+            .placements
+            .iter()
+            .filter(|p| p.image >= SIXEL_IDS)
+            .filter(|p| {
+                let covered = !transparent
+                    && p.line >= line
+                    && p.line + p.rows as i64 <= line + rows as i64
+                    && p.col >= col
+                    && p.col + p.cols <= col + cols;
+                // Only judged when entirely on the screen.
+                let on_screen =
+                    p.line >= first && p.line + (p.rows as i64) <= first + rows_on_screen as i64;
+                let erased = on_screen
+                    && (0..p.rows).all(|r| {
+                        let row = &self.grid.rows[(p.line - first) as usize + r];
+                        let end = (p.col + p.cols).min(row.cells.len());
+                        !row.cells[p.col.min(end)..end]
+                            .iter()
+                            .any(|c| c.flags.contains(Flags::SIXEL))
+                    });
+                covered || erased
+            })
+            .copied()
+            .collect();
+        let g = self.graphics_mut();
+        g.placements.retain(|p| !gone.contains(p));
+        // Sixel images belong to their one placement: without it (deleted,
+        // scrolled off, hidden) nothing can show them again.
+        let orphans: Vec<u32> = g
+            .images
+            .keys()
+            .copied()
+            .filter(|&i| i >= SIXEL_IDS && i != id && !g.placements.iter().any(|p| p.image == i))
+            .collect();
+        for i in orphans {
+            g.remove_image(i, false);
         }
         let placement = Placement {
             image: id,
@@ -1220,24 +1288,60 @@ impl State {
     }
 }
 
-/// The image id a placeholder cell's foreground color encodes.
+/// The low 24 bits of the image id a placeholder cell's foreground color
+/// encodes (256-color: the index).
 fn placeholder_id(color: Color) -> Option<u32> {
     match color {
         Color::Rgb(r, g, b) => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
-        _ => None,
+        Color::Indexed(i) => Some(i as u32),
+        Color::Default => None,
     }
 }
 
-/// The image row and column encoded by the diacritics after U+10EEEE.
-fn placeholder_position(text: &str) -> Option<(usize, usize)> {
-    let mut chars = text.chars();
-    if chars.next()? != '\u{10EEEE}' {
-        return None;
-    }
-    let index = |c: char| DIACRITICS.binary_search(&c).ok();
-    let row = chars.next().and_then(index).unwrap_or(0);
-    let col = chars.next().and_then(index).unwrap_or(0);
-    Some((row, col))
+/// Row, column and most significant byte of the image id, from the
+/// diacritics after U+10EEEE; each may be left out.
+fn placeholder_marks(text: &str) -> [Option<u32>; 3] {
+    let mut chars = text.chars().skip(1);
+    let mut index = || {
+        chars
+            .next()
+            .and_then(|c| DIACRITICS.binary_search(&c).ok())
+            .map(|i| i as u32)
+    };
+    [index(), index(), index()]
+}
+
+/// One placeholder cell, resolved: image id, image row, image column.
+#[derive(Clone, Copy, PartialEq)]
+struct Mark {
+    id: u32,
+    row: u32,
+    col: u32,
+}
+
+/// Where an image lies in the cells of its virtual placement:
+/// (x, y, w, h) in cells, from the placement's top-left cell, and the
+/// placement's size in whole cells.
+fn virtual_box(stored: &Stored, cell_px: (u32, u32)) -> ([f32; 4], (u32, u32)) {
+    let (cw, ch) = (cell_px.0.max(1) as f32, cell_px.1.max(1) as f32);
+    let (iw, ih) = (
+        stored.image.width.max(1) as f32,
+        stored.image.height.max(1) as f32,
+    );
+    let (nw, nh) = (iw / cw, ih / ch);
+    let (bc, br) = match stored.virt {
+        (0, 0) => return ([0.0, 0.0, nw, nh], (nw.ceil() as u32, nh.ceil() as u32)),
+        (c, 0) => (c, (c as f32 * nh / nw).ceil().max(1.0) as u32),
+        (0, r) => ((r as f32 * nw / nh).ceil().max(1.0) as u32, r),
+        (c, r) => (c, r),
+    };
+    // Fitted into the box, keeping the aspect ratio, centered (as kitty).
+    let scale = (bc as f32 / nw).min(br as f32 / nh);
+    let (w, h) = (nw * scale, nh * scale);
+    (
+        [(bc as f32 - w) / 2.0, (br as f32 - h) / 2.0, w, h],
+        (bc, br),
+    )
 }
 
 impl Term {
@@ -1248,89 +1352,148 @@ impl Term {
         let g = s.graphics();
         let base = s.abs_line(0);
         let first = self.first_line() as i64;
-        let mut out: Vec<ImageView> = g
-            .placements
-            .iter()
-            .filter_map(|p| {
-                let line = p.line - base;
-                if line + (p.rows as i64) <= first || line >= s.rows as i64 {
-                    return None;
-                }
-                let stored = g.images.get(&p.image)?;
-                let (iw, ih) = (stored.image.width as f32, stored.image.height as f32);
-                let [x, y, w, h] = p.src.map(|v| v as f32);
-                Some(ImageView {
+        let offset = self.display_offset() as i64;
+        // Content line -> row, for lines in the view.
+        let row_at = |line: i64| -> Option<&crate::grid::Row> {
+            let y = line + offset;
+            (y >= 0 && y < s.rows as i64).then(|| self.visible_row(y as usize))
+        };
+        let mut out: Vec<ImageView> = Vec::new();
+        for p in &g.placements {
+            let line = p.line - base;
+            if line + (p.rows as i64) <= first || line >= s.rows as i64 {
+                continue;
+            }
+            let Some(stored) = g.images.get(&p.image) else {
+                continue;
+            };
+            let (iw, ih) = (stored.image.width as f32, stored.image.height as f32);
+            let [x, y, w, h] = p.src.map(|v| v as f32);
+            if p.image < SIXEL_IDS {
+                out.push(ImageView {
                     image: &stored.image,
                     line: line as isize,
                     col: p.col,
                     rect: p.rect,
                     uv: [x / iw, y / ih, (x + w) / iw, (y + h) / ih],
                     z: p.z,
-                })
-            })
-            .collect();
+                });
+                continue;
+            }
+            // Sixel: only the cells still marked as the image's (text
+            // written over it replaced those parts).
+            let [_, _, wc, hc] = p.rect;
+            for r in 0..p.rows {
+                let Some(row) = row_at(line + r as i64) else {
+                    continue;
+                };
+                let end = (p.col + p.cols).min(row.cells.len());
+                let mut c = p.col;
+                while c < end {
+                    if !row.cells[c].flags.contains(Flags::SIXEL) {
+                        c += 1;
+                        continue;
+                    }
+                    let run = c;
+                    while c < end && row.cells[c].flags.contains(Flags::SIXEL) {
+                        c += 1;
+                    }
+                    let (x0, x1) = ((run - p.col) as f32, ((c - p.col) as f32).min(wc));
+                    let (y0, y1) = (r as f32, (r as f32 + 1.0).min(hc));
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    out.push(ImageView {
+                        image: &stored.image,
+                        line: line as isize + r as isize,
+                        col: run,
+                        rect: [0.0, 0.0, x1 - x0, y1 - y0],
+                        uv: [x0 / wc, y0 / hc, x1 / wc, y1 / hc],
+                        z: p.z,
+                    });
+                }
+            }
+        }
         // Kitty Unicode placeholders: the image is not a placement but is
         // referenced by cells carrying U+10EEEE. Scanning the cells makes the
         // image disappear as soon as those cells are overwritten or cleared,
         // which normal placements do not do.
         for y in 0..s.rows {
             let row = self.visible_row(y);
-            let mut x = 0;
-            while x < row.cells.len() {
-                let cell = &row.cells[x];
-                if !cell.flags.contains(Flags::PLACEHOLDER) {
-                    x += 1;
-                    continue;
+            let line = y as isize - offset as isize;
+            // Missing diacritics come from the cell to the left (same
+            // colors): same row and id byte, next column.
+            let mut left: Option<(Color, Color, u16, Mark, u32)> = None;
+            let mut run: Option<(usize, Mark, usize)> = None;
+            let flush = |run: Option<(usize, Mark, usize)>| {
+                let (x, m, len) = run?;
+                let stored = g.images.get(&m.id)?;
+                let ([ox, oy, w, h], (bc, br)) = virtual_box(stored, s.cell_px);
+                if m.row >= br || m.col >= bc {
+                    return None;
                 }
-                let id = placeholder_id(cell.fg);
-                let (r, c0) = self
-                    .cluster(cell)
-                    .and_then(placeholder_position)
-                    .unwrap_or((0, 0));
-                let (Some(id), Some(stored)) = (id, id.and_then(|id| g.images.get(&id))) else {
-                    x += 1;
-                    continue;
-                };
-                let (cw, ch) = (s.cell_px.0.max(1), s.cell_px.1.max(1));
-                let img_cols = stored.image.width.div_ceil(cw) as usize;
-                let img_rows = stored.image.height.div_ceil(ch) as usize;
-                if r >= img_rows || c0 >= img_cols {
-                    x += 1;
-                    continue;
+                let len = len.min((bc - m.col) as usize);
+                let (c0, c1) = (m.col as f32, (m.col as usize + len) as f32);
+                let (r0, r1) = (m.row as f32, m.row as f32 + 1.0);
+                let (x0, x1) = (c0.max(ox), c1.min(ox + w));
+                let (y0, y1) = (r0.max(oy), r1.min(oy + h));
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
                 }
-                let mut end = x + 1;
-                while end < row.cells.len() {
-                    let next = &row.cells[end];
-                    if !next.flags.contains(Flags::PLACEHOLDER) {
-                        break;
-                    }
-                    let next_pos = self
-                        .cluster(next)
-                        .and_then(placeholder_position)
-                        .unwrap_or((0, 0));
-                    if placeholder_id(next.fg) != Some(id) || next_pos != (r, c0 + (end - x)) {
-                        break;
-                    }
-                    end += 1;
-                }
-                let len = end - x;
-                let cols = img_cols.max(c0 + len) as f32;
-                let rows = img_rows.max(r + 1) as f32;
-                out.push(ImageView {
+                Some(ImageView {
                     image: &stored.image,
-                    line: y as isize,
+                    line,
                     col: x,
-                    rect: [0.0, 0.0, len as f32, 1.0],
-                    uv: [
-                        c0 as f32 / cols,
-                        r as f32 / rows,
-                        (c0 + len) as f32 / cols,
-                        (r + 1) as f32 / rows,
-                    ],
+                    rect: [x0 - c0, y0 - r0, x1 - x0, y1 - y0],
+                    uv: [(x0 - ox) / w, (y0 - oy) / h, (x1 - ox) / w, (y1 - oy) / h],
                     z: 0,
-                });
-                x = end;
+                })
+            };
+            for (x, cell) in row.cells.iter().enumerate() {
+                let mark = cell
+                    .flags
+                    .contains(Flags::PLACEHOLDER)
+                    .then(|| placeholder_id(cell.fg))
+                    .flatten()
+                    .map(|low| {
+                        let [r, c, msb] = self
+                            .cluster(cell)
+                            .map(placeholder_marks)
+                            .unwrap_or([None; 3]);
+                        let prev = left
+                            .filter(|l| {
+                                (l.0, l.1, l.2) == (cell.fg, cell.bg, cell.ul) && l.4 == low
+                            })
+                            .map(|l| l.3);
+                        let row = r.or(prev.map(|p| p.row)).unwrap_or(0);
+                        let col = c
+                            .or(prev.filter(|p| p.row == row).map(|p| p.col + 1))
+                            .unwrap_or(0);
+                        let msb = msb.or(prev.map(|p| p.id >> 24)).unwrap_or(0);
+                        (
+                            low,
+                            Mark {
+                                id: msb << 24 | low,
+                                row,
+                                col,
+                            },
+                        )
+                    });
+                left = mark.map(|(low, m)| (cell.fg, cell.bg, cell.ul, m, low));
+                match (mark, &mut run) {
+                    (Some((_, m)), Some((_, rm, len)))
+                        if m.id == rm.id && m.row == rm.row && m.col == rm.col + *len as u32 =>
+                    {
+                        *len += 1;
+                    }
+                    (Some((_, m)), _) => {
+                        out.extend(flush(run.take()));
+                        run = Some((x, m, 1));
+                    }
+                    (None, _) => out.extend(flush(run.take())),
+                }
             }
+            out.extend(flush(run.take()));
         }
         out.sort_by_key(|v| v.z);
         out
@@ -1633,6 +1796,93 @@ mod tests {
         assert_eq!(&v.image.rgba[..4], &[128, 0, 0, 128]);
         // The cursor goes after the image, on its last row.
         assert_eq!((t.cursor().x, t.cursor().y), (4, 1));
+    }
+
+    #[test]
+    fn unicode_placeholders_inherit_marks() {
+        // As ratatui-image (glry) draws them: only the first cell of a row
+        // has diacritics (row, column 0, id's high byte); the rest are bare
+        // U+10EEEE. The id has a high byte, so the color alone is not it.
+        let mut t = term();
+        let id: u32 = 0x0500_0007;
+        let px = b64(&[0u8, 0, 255, 255].repeat(30 * 40));
+        t.advance(format!("\x1b_Ga=T,f=32,s=30,v=40,i={id},U=1,q=2;{px}\x1b\\").as_bytes());
+        for (r, mark) in DIACRITICS.iter().take(2).enumerate() {
+            let row = format!(
+                "\x1b[{};3H\x1b[38;2;0;0;7m\u{10EEEE}{}{}{}\u{10EEEE}\u{10EEEE}\x1b[0m",
+                r + 1,
+                mark,
+                DIACRITICS[0],
+                DIACRITICS[5],
+            );
+            t.advance(row.as_bytes());
+        }
+        let images = t.images();
+        assert_eq!(images.len(), 2);
+        for (r, v) in images.iter().enumerate() {
+            assert_eq!((v.line, v.col), (r as isize, 2));
+            assert_eq!(v.rect, [0.0, 0.0, 3.0, 1.0]);
+            assert_eq!(v.uv, [0.0, r as f32 * 0.5, 1.0, (r + 1) as f32 * 0.5]);
+        }
+        // Without the high byte the cells name another (missing) image.
+        t.advance(b"\x1b[2J\x1b[1;1H\x1b[38;2;0;0;7m\xf4\x8e\xbb\xae\x1b[0m");
+        assert!(t.images().is_empty());
+    }
+
+    #[test]
+    fn virtual_placement_is_not_at_the_cursor() {
+        let mut t = term();
+        let px = b64(&[255u8, 0, 0, 255].repeat(10 * 20));
+        t.advance(format!("\x1b_Ga=t,f=32,s=10,v=20,i=9,q=2;{px}\x1b\\").as_bytes());
+        // Fitted into 4x2 cells (40x40 px): 20x40 px, centered.
+        t.advance(b"\x1b_Ga=p,U=1,i=9,c=4,r=2,q=2\x1b\\");
+        assert!(t.images().is_empty());
+        assert_eq!((t.cursor().x, t.cursor().y), (0, 0));
+        let p =
+            |row: usize, col: usize| format!("\u{10EEEE}{}{}", DIACRITICS[row], DIACRITICS[col]);
+        t.advance(
+            format!(
+                "\x1b[38;2;0;0;9m{}{}{}{}",
+                p(0, 0),
+                p(0, 1),
+                p(0, 2),
+                p(0, 3)
+            )
+            .as_bytes(),
+        );
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].rect, [1.0, 0.0, 2.0, 1.0]);
+        assert_eq!(images[0].uv, [0.0, 0.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn sixel_cells_written_over_lose_the_image() {
+        let mut t = term();
+        // 30x40 px = 3x2 cells.
+        let band = "#1!30~";
+        let sixel = format!(
+            "\x1bP0;1q\"1;1;30;40#1;2;100;0;0{}\x1b\\",
+            [band; 7].join("-")
+        );
+        t.advance(sixel.as_bytes());
+        assert_eq!(t.images().len(), 2);
+        // yazi erases a preview by writing spaces over it.
+        t.advance(b"\x1b[1;2H \x1b[2;1H   ");
+        let images = t.images();
+        assert_eq!(images.len(), 2);
+        assert_eq!((images[0].line, images[0].col), (0, 0));
+        assert_eq!(images[0].rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!((images[1].line, images[1].col), (0, 2));
+        assert_eq!(images[1].uv, [2.0 / 3.0, 0.0, 1.0, 0.5]);
+        t.advance(b"\x1b[2J");
+        assert!(t.images().is_empty());
+        // The next image drops the old, now invisible one.
+        t.advance(b"\x1b[1;1H");
+        t.advance(sixel.as_bytes());
+        let g = t.state.graphics();
+        assert_eq!(g.placements.len(), 1);
+        assert_eq!(g.images.len(), 1);
     }
 
     #[test]

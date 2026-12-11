@@ -33,6 +33,10 @@ impl Flags {
     pub const CLUSTER: Self = Self(1 << 10);
     /// A Kitty Unicode placeholder cell (the image is drawn separately).
     pub const PLACEHOLDER: Self = Self(1 << 14);
+    /// Part of a Sixel image. Writing or erasing the cell clears the flag,
+    /// which removes that cell's part of the image (as on a VT340, where
+    /// the image is pixels in the cells, not a layer above them).
+    pub const SIXEL: Self = Self(1 << 15);
 
     /// Underline style (bits 11-13, see [`UnderlineStyle`]); `UNDERLINE` is
     /// also set whenever the style is not `None`, for a cheap check.
