@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const VERSION: &str = "v1";
+const VERSION: &str = "v2";
 
 pub struct MatchCache {
     file: Option<PathBuf>,

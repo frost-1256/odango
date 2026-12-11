@@ -75,6 +75,27 @@ impl Pty {
         cwd: Option<&std::path::Path>,
         env: &[(&str, &OsStr)],
     ) -> io::Result<Self> {
+        Self::spawn_inner(program, &[], size, cwd, env)
+    }
+
+    /// Run a shell command line (`/bin/sh -c COMMAND`) instead of a shell.
+    pub fn spawn_command(
+        command: &str,
+        size: WinSize,
+        cwd: Option<&std::path::Path>,
+        env: &[(&str, &OsStr)],
+    ) -> io::Result<Self> {
+        let args = [OsStr::new("-c"), OsStr::new(command)];
+        Self::spawn_inner(Some(OsStr::new("/bin/sh")), &args, size, cwd, env)
+    }
+
+    fn spawn_inner(
+        program: Option<&OsStr>,
+        args: &[&OsStr],
+        size: WinSize,
+        cwd: Option<&std::path::Path>,
+        env: &[(&str, &OsStr)],
+    ) -> io::Result<Self> {
         let master =
             rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         rustix::pty::grantpt(&master)?;
@@ -97,6 +118,7 @@ impl Pty {
             .unwrap_or(OsStr::new("/bin/sh"));
 
         let mut cmd = Command::new(program);
+        cmd.args(args);
         cmd.stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave))
@@ -111,7 +133,9 @@ impl Pty {
             cmd.env_remove(name);
         }
         cmd.envs(env.iter().copied());
-        integration::apply(&mut cmd, program);
+        if args.is_empty() {
+            integration::apply(&mut cmd, program);
+        }
         unsafe {
             // Runs in the child between fork and exec: only async-signal-safe syscalls.
             cmd.pre_exec(|| {

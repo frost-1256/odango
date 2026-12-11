@@ -30,18 +30,28 @@ pub struct Palette {
 pub const VISIBLE: usize = 10;
 
 impl Palette {
-    /// Every action, then every theme in `themes`.
-    pub fn new(keys: &Keybindings, themes: Vec<String>) -> Self {
+    /// Every action, then the modules' (`(git.lazygit, title)`), then every
+    /// theme in `themes`.
+    pub fn new(keys: &Keybindings, modules: Vec<(String, String)>, themes: Vec<String>) -> Self {
         let mut entries: Vec<Entry> = Action::all()
             .into_iter()
             .filter(|(_, a, _)| *a != Action::CommandPalette)
             .map(|(name, action, title)| Entry {
-                key: keys.key_for(action).map(|k| k.to_string()),
+                key: keys.key_label(action),
                 command: Command::Action(action),
                 title,
                 name,
             })
             .collect();
+        entries.extend(modules.into_iter().filter_map(|(name, title)| {
+            let action = Action::parse(&name)?;
+            Some(Entry {
+                key: keys.key_label(action),
+                command: Command::Action(action),
+                title,
+                name,
+            })
+        }));
         entries.extend(themes.into_iter().map(|theme| Entry {
             title: format!("Theme: {theme}"),
             name: format!("theme {theme}"),
@@ -137,7 +147,7 @@ mod tests {
     #[test]
     fn fuzzy_order() {
         let themes = vec!["nord".to_owned(), "gruvbox-dark".to_owned()];
-        let mut p = Palette::new(&Keybindings::default(), themes);
+        let mut p = Palette::new(&Keybindings::default(), Vec::new(), themes);
         let action = |a| Some(Command::Action(a));
         assert_eq!(p.matches().len(), Action::all().len() - 1 + 2);
         assert_eq!(p.chosen(), action(Action::Copy));

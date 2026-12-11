@@ -17,6 +17,11 @@ usage:
   odango attach [NAME]         session NAME in this terminal (Ctrl+\\ d detaches)
   odango ls                    list the running sessions
   odango settings              edit the config file in a full-screen TUI
+  odango themes [--light|--dark]
+                               list the themes with their colors
+  odango modules               list the modules and whether they may run
+  odango modules allow NAME    allow module NAME as its files are now
+  odango modules revoke NAME   take that back (`--all`: every module)
   odango cli [-s NAME] COMMAND control a session:
       list                     tabs and panes
       send-text [-p PANE] TEXT type TEXT into a pane
@@ -56,6 +61,11 @@ pub fn run(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
         }
         "cli" => cli(&args[1..]),
         "settings" | "config" => crate::settings::run(),
+        "themes" | "list-themes" => {
+            list_themes(args.get(1).map(String::as_str));
+            Ok(())
+        }
+        "modules" => modules(&args[1..]),
         "quake" => quake(args.get(1).map_or("quake", String::as_str)),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -63,6 +73,118 @@ pub fn run(args: &[String]) -> Option<Result<(), Box<dyn Error>>> {
         }
         _ => return None,
     })
+}
+
+/// Every theme with a swatch of its colors: background with foreground
+/// text, then the 16 ANSI colors.
+fn list_themes(filter: Option<&str>) {
+    use std::fmt::Write as _;
+    let names = odango_config::theme_names();
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    let mut out = String::new();
+    for name in names {
+        let Some(p) = odango_config::theme(&name) else {
+            continue;
+        };
+        let light = odango_config::themes::is_light(&p);
+        match filter {
+            Some("--light") if !light => continue,
+            Some("--dark") if light => continue,
+            _ => {}
+        }
+        let bg = |c: odango_config::Rgb| format!("\x1b[48;2;{};{};{}m", c.0, c.1, c.2);
+        let fg = |c: odango_config::Rgb| format!("\x1b[38;2;{};{};{}m", c.0, c.1, c.2);
+        let _ = write!(
+            out,
+            "{name:width$}  {}  {}{} Aa {}\x1b[0m ",
+            if light { "light" } else { "dark " },
+            bg(p.background),
+            fg(p.foreground),
+            fg(p.cursor) + "█",
+        );
+        for c in p.ansi {
+            out += &bg(c);
+            out += "  ";
+        }
+        out += "\x1b[0m\n";
+    }
+    print!("{out}");
+}
+
+/// `odango modules`: what is installed and what may run (§8.16).
+fn modules(args: &[String]) -> Result<(), Box<dyn Error>> {
+    use odango_config::trust::{Trust, fingerprint, store_path};
+    let dir = Config::path()
+        .and_then(|p| odango_config::modules::dir_for(&p))
+        .ok_or("no config directory")?;
+    let store = store_path().ok_or("no state directory ($XDG_STATE_HOME or $HOME)")?;
+    let mut trust = Trust::load(&store);
+    let (found, warnings) = odango_config::modules::discover_all(&dir);
+    for w in warnings {
+        eprintln!("odango: {w}");
+    }
+    let find = |name: &str| {
+        found
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("no module `{name}` in {}", dir.display()))
+    };
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            if !Config::load().enable_modules {
+                println!("modules are off (set `enable_modules = true` to use them)");
+            }
+            if found.is_empty() {
+                println!("no modules in {}", dir.display());
+            }
+            for m in &found {
+                let state = match fingerprint(&m.dir) {
+                    Err(e) => format!("cannot check: {e}"),
+                    Ok(fp) if trust.is_allowed(&m.dir, &fp) => "allowed".into(),
+                    Ok(_) if trust.knows(&m.dir) => "changed since allowed (asks again)".into(),
+                    Ok(_) => "not allowed yet (asks when a window opens)".into(),
+                };
+                let off = if m.enabled { "" } else { ", disabled" };
+                println!("{:12} {state}{off}", m.name);
+            }
+            Ok(())
+        }
+        Some("allow") => {
+            let name = args.get(1).ok_or("usage: odango modules allow NAME")?;
+            let m = find(name)?;
+            let fp = fingerprint(&m.dir)?;
+            trust.allow(&m.dir, &fp);
+            trust.save(&store)?;
+            let run = match &m.run {
+                odango_config::modules::Run::Shell(line) => line.clone(),
+                odango_config::modules::Run::Argv(argv) => argv.join(" "),
+            };
+            println!("allowed {} ({}: {run})", m.name, m.dir.display());
+            Ok(())
+        }
+        Some("revoke") => match args.get(1).map(String::as_str) {
+            Some("--all") => {
+                Trust::default().save(&store)?;
+                println!("no module is allowed now");
+                Ok(())
+            }
+            Some(name) => {
+                let m = find(name)?;
+                if trust.revoke(&m.dir) {
+                    trust.save(&store)?;
+                    println!(
+                        "{} is not allowed now (running windows keep it until closed)",
+                        m.name
+                    );
+                } else {
+                    println!("{} was not allowed", m.name);
+                }
+                Ok(())
+            }
+            None => Err("usage: odango modules revoke NAME|--all".into()),
+        },
+        Some(other) => Err(format!("unknown `modules {other}` (list, allow, revoke)").into()),
+    }
 }
 
 fn server(name: &str) -> Result<(), Box<dyn Error>> {

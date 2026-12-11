@@ -302,9 +302,72 @@ impl Parser {
                 i += n;
                 continue;
             }
+            // Fast path 3: a whole CSI sequence in this chunk (SGR, cursor
+            // moves): read it in one go instead of a state per byte.
+            if b == 0x1b {
+                let n = self.csi_whole(h, rest);
+                if n > 0 {
+                    i += n;
+                    continue;
+                }
+            }
             self.ground_control(h, b);
             i += 1;
         }
+    }
+
+    /// `ESC [` + optional private marker + digits, `;` and `:` + final
+    /// byte, all in `s`: dispatch it and return its length. Anything else
+    /// (intermediates, controls inside, too many parameters, a sequence cut
+    /// by the chunk end) returns 0 and goes through the state machine,
+    /// which gives the same result for what this accepts.
+    #[inline]
+    fn csi_whole<H: Handler>(&mut self, h: &mut H, s: &[u8]) -> usize {
+        if s.len() < 3 || s[1] != b'[' {
+            return 0;
+        }
+        self.params.clear();
+        let mut param: u16 = 0;
+        let mut i = 2;
+        let mut marker = 0;
+        if matches!(s[2], 0x3c..=0x3f) {
+            self.intermediates[0] = s[2];
+            marker = 1;
+            i = 3;
+        }
+        while let Some(&b) = s.get(i) {
+            match b {
+                b'0'..=b'9' => {
+                    param = param.saturating_mul(10).saturating_add((b - b'0') as u16);
+                }
+                b';' | b':' => {
+                    // Leave room for the last one; the state machine
+                    // handles overflowing lists.
+                    if self.params.len() >= MAX_PARAMS - 1 {
+                        return 0;
+                    }
+                    if b == b';' {
+                        self.params.push(param);
+                    } else {
+                        self.params.extend(param);
+                    }
+                    param = 0;
+                }
+                0x40..=0x7e => {
+                    self.params.push(param);
+                    h.csi_dispatch(
+                        &self.params,
+                        &self.intermediates[..marker],
+                        false,
+                        b as char,
+                    );
+                    return i + 1;
+                }
+                _ => return 0,
+            }
+            i += 1;
+        }
+        0
     }
 
     #[inline]
@@ -317,7 +380,32 @@ impl Parser {
     }
 
     /// Print a run of non-control bytes that contains UTF-8.
-    fn print_utf8<H: Handler>(&mut self, h: &mut H, mut chunk: &[u8], at_end: bool) {
+    fn print_utf8<H: Handler>(&mut self, h: &mut H, chunk: &[u8], at_end: bool) {
+        // Validate and decode in one pass; the first invalid or cut-off
+        // sequence hands the rest to the `from_utf8` path below, which
+        // decides how much to replace.
+        let mut j = 0;
+        while j < chunk.len() {
+            let n = printable_ascii_run(&chunk[j..]);
+            if n > 0 {
+                h.print_ascii(&chunk[j..j + n]);
+                j += n;
+                continue;
+            }
+            match decode_utf8(&chunk[j..]) {
+                Some((c, len)) => {
+                    h.print(c);
+                    j += len;
+                }
+                None => break,
+            }
+        }
+        if j < chunk.len() {
+            self.print_utf8_checked(h, &chunk[j..], at_end);
+        }
+    }
+
+    fn print_utf8_checked<H: Handler>(&mut self, h: &mut H, mut chunk: &[u8], at_end: bool) {
         while !chunk.is_empty() {
             match std::str::from_utf8(chunk) {
                 Ok(s) => {
@@ -654,6 +742,49 @@ fn print_str<H: Handler>(h: &mut H, s: &str) {
     }
 }
 
+/// One well-formed UTF-8 sequence at the start of `s` (not ASCII): the
+/// character and its length. `None` for anything `from_utf8` would reject
+/// or a sequence cut off by the end of `s`.
+#[inline]
+fn decode_utf8(s: &[u8]) -> Option<(char, usize)> {
+    let cont = |i: usize| {
+        s.get(i)
+            .copied()
+            .filter(|b| b & 0xc0 == 0x80)
+            .map(|b| (b & 0x3f) as u32)
+    };
+    let b0 = *s.first()?;
+    let second = |lo: u8, hi: u8| s.get(1).copied().filter(|b| (lo..=hi).contains(b));
+    let (u, len) = match b0 {
+        0xc2..=0xdf => (((b0 & 0x1f) as u32) << 6 | cont(1)?, 2),
+        0xe0..=0xef => {
+            let b1 = match b0 {
+                0xe0 => second(0xa0, 0xbf)?,
+                0xed => second(0x80, 0x9f)?,
+                _ => second(0x80, 0xbf)?,
+            };
+            (
+                ((b0 & 0x0f) as u32) << 12 | ((b1 & 0x3f) as u32) << 6 | cont(2)?,
+                3,
+            )
+        }
+        0xf0..=0xf4 => {
+            let b1 = match b0 {
+                0xf0 => second(0x90, 0xbf)?,
+                0xf4 => second(0x80, 0x8f)?,
+                _ => second(0x80, 0xbf)?,
+            };
+            let u =
+                ((b0 & 0x07) as u32) << 18 | ((b1 & 0x3f) as u32) << 12 | cont(2)? << 6 | cont(3)?;
+            (u, 4)
+        }
+        _ => return None,
+    };
+    // SAFETY: the checks above are UTF-8's: no overlongs (C0, C1, E0 80-9F,
+    // F0 80-8F), no surrogates (ED A0-BF), nothing past U+10FFFF (F4 90+).
+    Some((unsafe { char::from_u32_unchecked(u) }, len))
+}
+
 #[inline]
 fn utf8_len(first: u8) -> usize {
     match first {
@@ -661,5 +792,40 @@ fn utf8_len(first: u8) -> usize {
         0xe0..=0xef => 3,
         0xf0..=0xf7 => 4,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_utf8;
+
+    /// The first character of `s` per `from_utf8`, if it is whole and valid.
+    fn oracle(s: &[u8]) -> Option<(char, usize)> {
+        let valid = match std::str::from_utf8(s) {
+            Ok(t) => t,
+            Err(e) => std::str::from_utf8(&s[..e.valid_up_to()]).unwrap(),
+        };
+        valid.chars().next().map(|c| (c, c.len_utf8()))
+    }
+
+    #[test]
+    fn decode_utf8_agrees_with_std() {
+        let tails = [
+            0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xf5, 0xff,
+        ];
+        for b0 in 0x80..=0xffu8 {
+            for &b1 in &tails {
+                for &b2 in &tails {
+                    for &b3 in &tails {
+                        let s = [b0, b1, b2, b3];
+                        assert_eq!(decode_utf8(&s), oracle(&s), "{s:02x?}");
+                        // Cut off by the end of the input.
+                        for n in 1..4 {
+                            assert_eq!(decode_utf8(&s[..n]), oracle(&s[..n]), "{:02x?}", &s[..n]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,10 +1,14 @@
 //! Key bindings: terminal actions on key combinations.
 //!
 //! ```toml
-//! [keys]
+//! keybindings = "tmux"         # a preset: odango, tmux, wezterm, kitty
+//!
+//! [keys]                       # over the preset
 //! "ctrl+shift+t" = "new_tab"
 //! "alt+1" = "goto_tab_1"
+//! "ctrl+a c" = "new_tab"       # a two-key sequence (prefix, then key)
 //! "ctrl+shift+w" = "none"      # unbind: the key goes to the application
+//! "ctrl+b g" = "git.lazygit"  # an action of a module (`modules/git`)
 //! ```
 //!
 //! Keys are named after the key without modifiers: `ctrl+shift+1`, not
@@ -21,10 +25,17 @@ pub enum Action {
     NewTab,
     /// Close the active pane (and its tab when it was the last one).
     ClosePane,
+    /// Close the active tab with all its panes.
+    CloseTab,
+    /// Focus the next / previous pane of the tab, in order.
+    NextPane,
+    PrevPane,
     NextTab,
     PrevTab,
     /// 1-based.
     GotoTab(u8),
+    /// A module's action (`git.lazygit`), by [`ModuleAction`] id.
+    Module(ModuleAction),
     MoveTabLeft,
     MoveTabRight,
     SplitRight,
@@ -73,6 +84,9 @@ const SIMPLE: &[(&str, Action, &str)] = {
         ("paste_primary", PastePrimary, "Paste primary selection"),
         ("new_tab", NewTab, "New tab"),
         ("close_pane", ClosePane, "Close pane"),
+        ("close_tab", CloseTab, "Close tab"),
+        ("next_pane", NextPane, "Next pane"),
+        ("prev_pane", PrevPane, "Previous pane"),
         ("next_tab", NextTab, "Next tab"),
         ("prev_tab", PrevTab, "Previous tab"),
         ("move_tab_left", MoveTabLeft, "Move tab left"),
@@ -140,9 +154,12 @@ impl Action {
         out
     }
 
-    fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         if let Some(&(_, a, _)) = SIMPLE.iter().find(|(n, ..)| *n == name) {
             return Some(a);
+        }
+        if let Some(m) = ModuleAction::parse(name) {
+            return Some(Action::Module(m));
         }
         if let Some(n) = name.strip_prefix("goto_tab_") {
             return n
@@ -165,6 +182,39 @@ impl Action {
             return dir(d).map(Action::Resize);
         }
         None
+    }
+}
+
+/// A module action name (`module.action`), interned so [`Action`] stays
+/// `Copy`. Any well-formed name is accepted: modules are found after the
+/// config is read, and a binding to a missing one does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleAction(u32);
+
+static MODULE_ACTIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+impl ModuleAction {
+    /// `module.action` with both parts made of `a-z 0-9 _ -`.
+    pub fn parse(name: &str) -> Option<Self> {
+        let (module, action) = name.split_once('.')?;
+        let ok = crate::modules::valid_name;
+        if !ok(module) || !ok(action) {
+            return None;
+        }
+        let mut names = MODULE_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = match names.iter().position(|n| n == name) {
+            Some(i) => i,
+            None => {
+                names.push(name.to_owned());
+                names.len() - 1
+            }
+        };
+        Some(Self(id as u32))
+    }
+
+    /// `module.action`
+    pub fn name(self) -> String {
+        MODULE_ACTIONS.lock().unwrap_or_else(|e| e.into_inner())[self.0 as usize].clone()
     }
 }
 
@@ -191,6 +241,10 @@ impl std::fmt::Display for KeyCombo {
             if on {
                 f.write_str(name)?;
             }
+        }
+        let modified = self.ctrl || self.alt || self.shift || self.logo;
+        if !modified && self.key.chars().count() == 1 {
+            return f.write_str(&self.key);
         }
         let mut chars = self.key.chars();
         match chars.next() {
@@ -265,72 +319,259 @@ impl KeyCombo {
     }
 }
 
+/// The keybinding presets (`keybindings = "…"`), named after where they
+/// come from.
+pub const PRESETS: &[&str] = &["odango", "tmux", "wezterm", "kitty"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keybindings {
     bindings: Vec<(KeyCombo, Action)>,
+    /// Two-key sequences: a prefix key, then a key (`ctrl+b c`).
+    sequences: Vec<(KeyCombo, KeyCombo, Action)>,
 }
 
 impl Default for Keybindings {
     fn default() -> Self {
-        use Action::*;
-        let mut b = vec![
-            ("ctrl+shift+c", Copy),
-            ("ctrl+shift+v", Paste),
-            ("shift+insert", PastePrimary),
-            ("ctrl+shift+t", NewTab),
-            ("ctrl+shift+w", ClosePane),
-            ("ctrl+tab", NextTab),
-            ("ctrl+shift+tab", PrevTab),
-            ("ctrl+pagedown", NextTab),
-            ("ctrl+pageup", PrevTab),
-            ("ctrl+shift+pageup", MoveTabLeft),
-            ("ctrl+shift+pagedown", MoveTabRight),
-            ("ctrl+shift+e", SplitRight),
-            ("ctrl+shift+o", SplitDown),
-            ("ctrl+shift+z", ToggleZoom),
-            ("ctrl+shift+left", Focus(Dir::Left)),
-            ("ctrl+shift+right", Focus(Dir::Right)),
-            ("ctrl+shift+up", Focus(Dir::Up)),
-            ("ctrl+shift+down", Focus(Dir::Down)),
-            ("ctrl+shift+alt+left", Resize(Dir::Left)),
-            ("ctrl+shift+alt+right", Resize(Dir::Right)),
-            ("ctrl+shift+alt+up", Resize(Dir::Up)),
-            ("ctrl+shift+alt+down", Resize(Dir::Down)),
-            ("ctrl+=", FontBigger),
-            ("ctrl++", FontBigger),
-            ("ctrl+-", FontSmaller),
-            ("ctrl+0", FontReset),
-            ("shift+pageup", ScrollPageUp),
-            ("shift+pagedown", ScrollPageDown),
-            ("shift+home", ScrollToTop),
-            ("shift+end", ScrollToBottom),
-            ("ctrl+shift+k", JumpPromptUp),
-            ("ctrl+shift+j", JumpPromptDown),
-            ("ctrl+shift+g", CopyLastOutput),
-            ("ctrl+shift+f", Search),
-            ("ctrl+shift+p", CommandPalette),
-            ("ctrl+shift+space", QuickSelect),
-            ("ctrl+shift+l", OpenUrl),
-            ("ctrl+shift+x", CopyMode),
-        ]
-        .into_iter()
-        .map(|(k, a)| (KeyCombo::parse(k).expect(k), a))
-        .collect::<Vec<_>>();
-        for n in 1..=9u8 {
-            let key = KeyCombo::parse(&format!("ctrl+shift+{n}")).unwrap();
-            b.push((key, GotoTab(n)));
-        }
-        Self { bindings: b }
+        Self::preset("odango").expect("odango preset")
     }
 }
 
+/// Terminal keys (clipboard, fonts, scrollback, search, ...) that the tmux
+/// preset keeps next to its prefix keys.
+const TERMINAL: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("ctrl+shift+c", Copy),
+        ("ctrl+shift+v", Paste),
+        ("shift+insert", PastePrimary),
+        ("ctrl+=", FontBigger),
+        ("ctrl++", FontBigger),
+        ("ctrl+-", FontSmaller),
+        ("ctrl+0", FontReset),
+        ("shift+pageup", ScrollPageUp),
+        ("shift+pagedown", ScrollPageDown),
+        ("shift+home", ScrollToTop),
+        ("shift+end", ScrollToBottom),
+        ("ctrl+shift+k", JumpPromptUp),
+        ("ctrl+shift+j", JumpPromptDown),
+        ("ctrl+shift+g", CopyLastOutput),
+        ("ctrl+shift+f", Search),
+        ("ctrl+shift+p", CommandPalette),
+        ("ctrl+shift+space", QuickSelect),
+        ("ctrl+shift+l", OpenUrl),
+        ("ctrl+shift+x", CopyMode),
+    ]
+};
+
+/// odango's own: no prefix, Ctrl+Shift for everything.
+const ODANGO: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("ctrl+shift+t", NewTab),
+        ("ctrl+shift+w", ClosePane),
+        ("ctrl+tab", NextTab),
+        ("ctrl+shift+tab", PrevTab),
+        ("ctrl+pagedown", NextTab),
+        ("ctrl+pageup", PrevTab),
+        ("ctrl+shift+pageup", MoveTabLeft),
+        ("ctrl+shift+pagedown", MoveTabRight),
+        ("ctrl+shift+e", SplitRight),
+        ("ctrl+shift+o", SplitDown),
+        ("ctrl+shift+z", ToggleZoom),
+        ("ctrl+shift+left", Focus(Dir::Left)),
+        ("ctrl+shift+right", Focus(Dir::Right)),
+        ("ctrl+shift+up", Focus(Dir::Up)),
+        ("ctrl+shift+down", Focus(Dir::Down)),
+        ("ctrl+shift+alt+left", Resize(Dir::Left)),
+        ("ctrl+shift+alt+right", Resize(Dir::Right)),
+        ("ctrl+shift+alt+up", Resize(Dir::Up)),
+        ("ctrl+shift+alt+down", Resize(Dir::Down)),
+    ]
+};
+
+/// WezTerm's defaults.
+const WEZTERM: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("ctrl+shift+c", Copy),
+        ("ctrl+shift+v", Paste),
+        ("shift+insert", PastePrimary),
+        ("ctrl+shift+t", NewTab),
+        ("ctrl+shift+w", CloseTab),
+        ("ctrl+tab", NextTab),
+        ("ctrl+shift+tab", PrevTab),
+        ("ctrl+pagedown", NextTab),
+        ("ctrl+pageup", PrevTab),
+        ("ctrl+shift+pageup", MoveTabLeft),
+        ("ctrl+shift+pagedown", MoveTabRight),
+        // Ctrl+Shift+Alt+% and Ctrl+Shift+Alt+" (by the character, so any
+        // keyboard layout works).
+        ("ctrl+alt+%", SplitRight),
+        ("ctrl+alt+\"", SplitDown),
+        ("ctrl+shift+left", Focus(Dir::Left)),
+        ("ctrl+shift+right", Focus(Dir::Right)),
+        ("ctrl+shift+up", Focus(Dir::Up)),
+        ("ctrl+shift+down", Focus(Dir::Down)),
+        ("ctrl+shift+alt+left", Resize(Dir::Left)),
+        ("ctrl+shift+alt+right", Resize(Dir::Right)),
+        ("ctrl+shift+alt+up", Resize(Dir::Up)),
+        ("ctrl+shift+alt+down", Resize(Dir::Down)),
+        ("ctrl+shift+z", ToggleZoom),
+        ("ctrl+=", FontBigger),
+        ("ctrl++", FontBigger),
+        ("ctrl+-", FontSmaller),
+        ("ctrl+0", FontReset),
+        ("shift+pageup", ScrollPageUp),
+        ("shift+pagedown", ScrollPageDown),
+        ("ctrl+shift+f", Search),
+        ("ctrl+shift+x", CopyMode),
+        ("ctrl+shift+space", QuickSelect),
+        ("ctrl+shift+p", CommandPalette),
+    ]
+};
+
+/// kitty's defaults (kitty_mod = Ctrl+Shift). kitty's windows are panes
+/// here; "new window" splits to the right and "next layout" zooms.
+const KITTY: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("ctrl+shift+c", Copy),
+        ("ctrl+shift+v", Paste),
+        ("shift+insert", PastePrimary),
+        ("ctrl+shift+pageup", ScrollPageUp),
+        ("ctrl+shift+pagedown", ScrollPageDown),
+        ("ctrl+shift+home", ScrollToTop),
+        ("ctrl+shift+end", ScrollToBottom),
+        ("ctrl+shift+z", JumpPromptUp),
+        ("ctrl+shift+x", JumpPromptDown),
+        ("ctrl+shift+g", CopyLastOutput),
+        ("ctrl+shift+h", Search),
+        ("ctrl+shift+enter", SplitRight),
+        ("ctrl+shift+w", ClosePane),
+        ("ctrl+shift+]", NextPane),
+        ("ctrl+shift+[", PrevPane),
+        ("ctrl+shift+l", ToggleZoom),
+        ("ctrl+shift+right", NextTab),
+        ("ctrl+shift+left", PrevTab),
+        ("ctrl+shift+t", NewTab),
+        ("ctrl+shift+q", CloseTab),
+        ("ctrl+shift+.", MoveTabRight),
+        ("ctrl+shift+,", MoveTabLeft),
+        ("ctrl+shift+=", FontBigger),
+        ("ctrl+shift++", FontBigger),
+        ("ctrl+shift+-", FontSmaller),
+        ("ctrl+shift+backspace", FontReset),
+        ("ctrl+shift+e", OpenUrl),
+        ("ctrl+shift+escape", CommandPalette),
+    ]
+};
+
+/// tmux's defaults after the prefix (Ctrl+B). Tabs are tmux's windows.
+const TMUX: &[(&str, Action)] = {
+    use Action::*;
+    &[
+        ("c", NewTab),
+        ("n", NextTab),
+        ("p", PrevTab),
+        ("&", CloseTab),
+        ("%", SplitRight),
+        ("\"", SplitDown),
+        ("left", Focus(Dir::Left)),
+        ("right", Focus(Dir::Right)),
+        ("up", Focus(Dir::Up)),
+        ("down", Focus(Dir::Down)),
+        ("ctrl+left", Resize(Dir::Left)),
+        ("ctrl+right", Resize(Dir::Right)),
+        ("ctrl+up", Resize(Dir::Up)),
+        ("ctrl+down", Resize(Dir::Down)),
+        ("alt+left", Resize(Dir::Left)),
+        ("alt+right", Resize(Dir::Right)),
+        ("alt+up", Resize(Dir::Up)),
+        ("alt+down", Resize(Dir::Down)),
+        ("z", ToggleZoom),
+        ("x", ClosePane),
+        ("o", NextPane),
+        (";", PrevPane),
+        ("[", CopyMode),
+        ("]", Paste),
+        ("pageup", ScrollPageUp),
+        ("f", Search),
+        (":", CommandPalette),
+        ("?", CommandPalette),
+    ]
+};
+
+/// kitty's hints (`ctrl+shift+p` then a kind).
+const KITTY_HINTS: &[&str] = &["f", "h", "w", "l", "n"];
+
 impl Keybindings {
+    pub fn preset(name: &str) -> Option<Self> {
+        let key = |k: &str| KeyCombo::parse(k).unwrap_or_else(|| panic!("{k}"));
+        let list = |l: &[(&str, Action)]| l.iter().map(|&(k, a)| (key(k), a)).collect::<Vec<_>>();
+        let mut b = Self {
+            bindings: Vec::new(),
+            sequences: Vec::new(),
+        };
+        match name {
+            "odango" => {
+                b.bindings = list(TERMINAL);
+                b.bindings.extend(list(ODANGO));
+                for n in 1..=9u8 {
+                    b.bindings
+                        .push((key(&format!("ctrl+shift+{n}")), Action::GotoTab(n)));
+                }
+            }
+            "wezterm" => {
+                b.bindings = list(WEZTERM);
+                for n in 1..=9u8 {
+                    b.bindings
+                        .push((key(&format!("ctrl+shift+{n}")), Action::GotoTab(n)));
+                    b.bindings
+                        .push((key(&format!("super+{n}")), Action::GotoTab(n)));
+                }
+            }
+            "kitty" => {
+                b.bindings = list(KITTY);
+                let prefix = key("ctrl+shift+p");
+                for k in KITTY_HINTS {
+                    b.sequences
+                        .push((prefix.clone(), key(k), Action::QuickSelect));
+                }
+            }
+            "tmux" => {
+                b.bindings = list(TERMINAL);
+                let prefix = key("ctrl+b");
+                for (k, a) in list(TMUX) {
+                    b.sequences.push((prefix.clone(), k, a));
+                }
+                // Windows are numbered from 0 in tmux.
+                for n in 0..=8u8 {
+                    b.sequences
+                        .push((prefix.clone(), key(&n.to_string()), Action::GotoTab(n + 1)));
+                }
+            }
+            _ => return None,
+        }
+        Some(b)
+    }
+
     /// The first key bound to `action`.
     pub fn key_for(&self, action: Action) -> Option<&KeyCombo> {
         self.bindings
             .iter()
             .find(|&&(_, a)| a == action)
             .map(|(k, _)| k)
+    }
+
+    /// How to type `action`: `Ctrl+Shift+T`, or `Ctrl+B %` for a sequence.
+    pub fn key_label(&self, action: Action) -> Option<String> {
+        if let Some(k) = self.key_for(action) {
+            return Some(k.to_string());
+        }
+        self.sequences
+            .iter()
+            .find(|&&(_, _, a)| a == action)
+            .map(|(p, k, _)| format!("{p} {k}"))
     }
 
     pub fn lookup(&self, combo: &KeyCombo) -> Option<Action> {
@@ -340,24 +581,68 @@ impl Keybindings {
             .map(|&(_, a)| a)
     }
 
-    /// Apply a `[keys]` table over the defaults.
+    /// Whether `combo` starts a sequence.
+    pub fn is_prefix(&self, combo: &KeyCombo) -> bool {
+        self.sequences.iter().any(|(p, ..)| p == combo)
+    }
+
+    /// The action of `prefix` then `combo`.
+    pub fn lookup_sequence(&self, prefix: &KeyCombo, combo: &KeyCombo) -> Option<Action> {
+        self.sequences
+            .iter()
+            .find(|(p, k, _)| p == prefix && k == combo)
+            .map(|&(_, _, a)| a)
+    }
+
+    /// Apply a `[keys]` table over the preset.
     pub(crate) fn parse(&mut self, t: &toml::Table, w: &mut Vec<String>) {
         for (spec, value) in t {
-            let Some(combo) = KeyCombo::parse(spec) else {
+            let mut parts = spec.split_whitespace();
+            let first = parts.next().and_then(KeyCombo::parse);
+            let second = parts.next().map(KeyCombo::parse);
+            let (Some(combo), None) = (first.clone(), parts.next()) else {
                 w.push(format!("keys: cannot read key `{spec}`"));
                 continue;
+            };
+            let second = match second {
+                None => None,
+                Some(Some(k)) => Some(k),
+                Some(None) => {
+                    w.push(format!("keys: cannot read key `{spec}`"));
+                    continue;
+                }
             };
             let Some(name) = value.as_str() else {
                 w.push(format!("keys.\"{spec}\" must be an action name"));
                 continue;
             };
-            self.bindings.retain(|(k, _)| *k != combo);
-            if name == "none" {
-                continue;
-            }
-            match Action::parse(name) {
-                Some(action) => self.bindings.push((combo, action)),
-                None => w.push(format!("keys.\"{spec}\": unknown action `{name}`")),
+            let action = match name {
+                "none" => None,
+                _ => match Action::parse(name) {
+                    Some(a) => Some(a),
+                    None => {
+                        w.push(format!("keys.\"{spec}\": unknown action `{name}`"));
+                        continue;
+                    }
+                },
+            };
+            match second {
+                Some(key) => {
+                    self.sequences
+                        .retain(|(p, k, _)| !(*p == combo && *k == key));
+                    if let Some(a) = action {
+                        self.sequences.push((combo, key, a));
+                    }
+                }
+                None => {
+                    // A key of its own is no longer a prefix (`"ctrl+b" =
+                    // "none"` gives Ctrl+B back to the application).
+                    self.bindings.retain(|(k, _)| *k != combo);
+                    self.sequences.retain(|(p, ..)| *p != combo);
+                    if let Some(a) = action {
+                        self.bindings.push((combo, a));
+                    }
+                }
             }
         }
     }
@@ -379,6 +664,86 @@ mod tests {
             "Ctrl+Shift+T"
         );
         assert_eq!(k.key_for(Action::NextTab).unwrap().to_string(), "Ctrl+Tab");
+    }
+
+    #[test]
+    fn module_actions() {
+        let a = Action::parse("git.lazygit").unwrap();
+        assert_eq!(Action::parse("git.lazygit"), Some(a));
+        assert_ne!(Action::parse("git.status"), Some(a));
+        let Action::Module(m) = a else { panic!() };
+        assert_eq!(m.name(), "git.lazygit");
+        assert_eq!(Action::parse("git."), None);
+        assert_eq!(Action::parse("Git.x"), None);
+        assert_eq!(Action::parse("a.b.c"), None);
+    }
+
+    #[test]
+    fn presets() {
+        let key = |k: &str| KeyCombo::parse(k).unwrap();
+        for name in PRESETS {
+            let k = Keybindings::preset(name).unwrap();
+            assert!(k.key_label(Action::NewTab).is_some(), "{name}");
+            assert!(k.key_label(Action::SplitRight).is_some(), "{name}");
+            assert_eq!(k.lookup(&key("ctrl+shift+c")), Some(Action::Copy), "{name}");
+        }
+        assert!(Keybindings::preset("emacs").is_none());
+        let tmux = Keybindings::preset("tmux").unwrap();
+        let b = key("ctrl+b");
+        assert!(tmux.is_prefix(&b));
+        assert_eq!(tmux.lookup(&b), None);
+        assert_eq!(
+            tmux.lookup_sequence(&b, &key("%")),
+            Some(Action::SplitRight)
+        );
+        assert_eq!(
+            tmux.lookup_sequence(&b, &key("\"")),
+            Some(Action::SplitDown)
+        );
+        assert_eq!(
+            tmux.lookup_sequence(&b, &key("0")),
+            Some(Action::GotoTab(1))
+        );
+        assert_eq!(tmux.key_label(Action::NewTab).as_deref(), Some("Ctrl+B c"));
+        let wez = Keybindings::preset("wezterm").unwrap();
+        assert_eq!(wez.lookup(&key("ctrl+alt+%")), Some(Action::SplitRight));
+        assert_eq!(wez.lookup(&key("ctrl+shift+w")), Some(Action::CloseTab));
+        let kitty = Keybindings::preset("kitty").unwrap();
+        assert_eq!(
+            kitty.lookup(&key("ctrl+shift+enter")),
+            Some(Action::SplitRight)
+        );
+        assert_eq!(kitty.lookup(&key("ctrl+shift+]")), Some(Action::NextPane));
+        assert_eq!(
+            kitty.lookup_sequence(&key("ctrl+shift+p"), &key("f")),
+            Some(Action::QuickSelect)
+        );
+    }
+
+    #[test]
+    fn keys_table_edits_sequences() {
+        let mut k = Keybindings::preset("tmux").unwrap();
+        let mut w = Vec::new();
+        let t: toml::Table = r#"
+            "ctrl+a c" = "new_tab"
+            "ctrl+b x" = "none"
+            "ctrl+a  %  extra" = "new_tab"
+        "#
+        .parse()
+        .unwrap();
+        k.parse(&t, &mut w);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let key = |s: &str| KeyCombo::parse(s).unwrap();
+        assert_eq!(
+            k.lookup_sequence(&key("ctrl+a"), &key("c")),
+            Some(Action::NewTab)
+        );
+        assert_eq!(k.lookup_sequence(&key("ctrl+b"), &key("x")), None);
+        assert!(k.is_prefix(&key("ctrl+b")));
+        // A key of its own stops being a prefix.
+        let t: toml::Table = r#""ctrl+b" = "none""#.parse().unwrap();
+        k.parse(&t, &mut w);
+        assert!(!k.is_prefix(&key("ctrl+b")));
     }
 
     #[test]

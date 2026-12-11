@@ -397,10 +397,12 @@ fn set_modes(shown: &mut Option<Modes>, out: &mut String, m: Modes) {
         }
         if old.map(|o| (o.cursor_shape, o.cursor_blink)) != Some((m.cursor_shape, m.cursor_blink)) {
             let n = match m.cursor_shape {
+                // The outer terminal's own default.
+                CursorShape::Default => 0,
                 CursorShape::Block => 1,
                 CursorShape::Underline => 3,
                 CursorShape::Bar => 5,
-            } + u8::from(!m.cursor_blink);
+            } + u8::from(m.cursor_shape != CursorShape::Default && !m.cursor_blink);
             let _ = write!(out, "\x1b[{n} q");
         }
     }

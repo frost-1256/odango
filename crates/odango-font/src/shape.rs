@@ -74,6 +74,29 @@ pub fn parse_features(specs: &[String]) -> Result<Vec<(Tag, u16)>, String> {
         .collect()
 }
 
+/// Parse variation axis settings: `wght=450`, `slnt=-10`.
+pub fn parse_variations(specs: &[String]) -> Result<Vec<(Tag, f32)>, String> {
+    specs
+        .iter()
+        .map(|spec| {
+            let (name, value) = spec
+                .trim()
+                .split_once('=')
+                .ok_or_else(|| format!("`{spec}` is not axis=value"))?;
+            let value: f32 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad value in `{spec}`"))?;
+            let bytes: [u8; 4] = name
+                .trim()
+                .as_bytes()
+                .try_into()
+                .map_err(|_| format!("axis `{}` is not four letters", name.trim()))?;
+            Ok((tag_from_bytes(&bytes), value))
+        })
+        .collect()
+}
+
 /// Characters around which coding-font ligatures and alternates happen.
 fn may_ligate(text: &str) -> bool {
     text.bytes().any(|b| {

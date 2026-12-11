@@ -87,10 +87,63 @@ impl SettingsEditor {
             .and_then(Item::as_value)
             .map(|v| v.decor().clone());
         let mut value = value;
+        let new = decor.is_none() && !self.doc.contains_key(key);
         if let Some(decor) = decor {
             *value.decor_mut() = decor;
         }
         self.doc[key] = Item::Value(value);
+        if new {
+            self.place_new(key);
+        }
+    }
+
+    /// Move a key just added next to the others of its group
+    /// (`categories`), so the file stays grouped: after the last key of the
+    /// same group, else after the last key of an earlier group under a
+    /// `# Group` comment, else (only later groups, or none) at the end
+    /// under that comment. Everything else keeps its place.
+    fn place_new(&mut self, key: &str) {
+        use crate::categories::{CATEGORIES, place};
+        let Some((group, _)) = place(key) else {
+            return;
+        };
+        let table = self.doc.as_table_mut();
+        let others: Vec<String> = table
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .filter(|k| k != key)
+            .collect();
+        let group_of = |k: &str| place(k).map(|(g, _)| g);
+        let same = others.iter().rposition(|k| group_of(k) == Some(group));
+        if same.is_none() {
+            let any_values = table.iter().any(|(k, item)| k != key && item.is_value());
+            let header = if any_values {
+                format!("\n# {}\n", CATEGORIES[group].0)
+            } else {
+                format!("# {}\n", CATEGORIES[group].0)
+            };
+            if let Some(mut k) = table.key_mut(key) {
+                k.leaf_decor_mut().set_prefix(header);
+            }
+        }
+        let anchor = same.or_else(|| {
+            others
+                .iter()
+                .rposition(|k| group_of(k).is_some_and(|g| g < group))
+        });
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let mut rank: std::collections::HashMap<&str, usize> = others
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i * 2))
+            .collect();
+        rank.insert(key, anchor * 2 + 1);
+        table.sort_values_by(|a, _, b, _| {
+            let r = |k: &toml_edit::Key| rank.get(k.get()).copied().unwrap_or(usize::MAX);
+            r(a).cmp(&r(b))
+        });
     }
 
     /// Write the file (atomically). The parent directory is created if needed.
@@ -100,6 +153,12 @@ impl SettingsEditor {
     /// the config directory's watcher sees the change. A read-only target
     /// (the Nix store) fails with its error instead of replacing the link.
     pub fn save(&self) -> Result<(), String> {
+        if managed_by_nix(&self.path) {
+            return Err(format!(
+                "{} is managed by Nix (read-only): change programs.odango.settings instead",
+                self.path.display()
+            ));
+        }
         let text = self.doc.to_string();
         let dir = match self.path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -137,6 +196,12 @@ impl SettingsEditor {
         }
         Ok(())
     }
+}
+
+/// Whether `path` resolves into the Nix store (home-manager's
+/// `programs.odango`), where nothing can be written.
+pub fn managed_by_nix(path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|p| p.starts_with("/nix/store"))
 }
 
 /// Write `text` to `path` through a temporary file in the same directory, so
@@ -299,5 +364,51 @@ mod symlink_tests {
         assert!(text.contains("# dotfiles"), "{text}");
         assert!(text.contains("font_size = 18.0"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    fn editor(text: &str) -> SettingsEditor {
+        SettingsEditor {
+            path: PathBuf::from("/nonexistent/config.toml"),
+            doc: text.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn new_keys_join_their_group() {
+        let mut e = editor(
+            "# mine\ntheme = \"nord\"\nfont_family = \"Hack\"\n\nshell = \"zsh\" # login\n\n\
+             [keys]\n\"ctrl+t\" = \"new_tab\"\n",
+        );
+        // Next to the other font key, before `shell`.
+        e.set_float("font_size", 14.0);
+        // No cursor key yet: after the font group, with a heading.
+        e.set_str("cursor_style", "bar");
+        // A later group than everything: at the end of the values.
+        e.set_bool("enable_modules", true);
+        // Changing a key leaves it where it is.
+        e.set_str("theme", "dracula");
+        assert_eq!(
+            e.doc.to_string(),
+            "# mine\ntheme = \"dracula\"\nfont_family = \"Hack\"\nfont_size = 14.0\n\
+             \n# Cursor\ncursor_style = \"bar\"\n\nshell = \"zsh\" # login\n\
+             \n# Modules\nenable_modules = true\n\n\
+             [keys]\n\"ctrl+t\" = \"new_tab\"\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_file_gets_headings_without_a_blank_first_line() {
+        let mut e = editor("");
+        e.set_float("font_size", 13.0);
+        e.set_str("theme", "nord");
+        assert_eq!(
+            e.doc.to_string(),
+            "# Font\nfont_size = 13.0\n\n# Theme\ntheme = \"nord\"\n"
+        );
     }
 }

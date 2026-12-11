@@ -96,11 +96,22 @@ pub struct PaneFrame {
     pub rect: Option<Rect>,
 }
 
-#[derive(Default)]
 pub struct Animator {
     panes: HashMap<PaneId, PaneAnim>,
     /// Some animation still runs: another frame is needed.
     running: bool,
+    /// Multiplier for the durations (2 = twice as fast).
+    speed: f32,
+}
+
+impl Default for Animator {
+    fn default() -> Self {
+        Self {
+            panes: HashMap::new(),
+            running: false,
+            speed: 1.0,
+        }
+    }
 }
 
 impl Animator {
@@ -109,17 +120,26 @@ impl Animator {
         self.running
     }
 
+    /// `speed` = 2 runs every animation twice as fast.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed.clamp(0.1, 5.0);
+    }
+
+    fn duration(&self, base: Duration) -> Duration {
+        base.div_f32(self.speed)
+    }
+
     /// Forget panes that are gone.
     pub fn retain(&mut self, alive: impl Fn(PaneId) -> bool) {
         self.panes.retain(|id, _| alive(*id));
     }
 
     /// Slide the content by `lines` (positive = towards older output).
-    fn scroll_by(a: &mut PaneAnim, lines: isize, cell_h: f32, now: Instant) {
+    fn scroll_by(a: &mut PaneAnim, lines: isize, cell_h: f32, now: Instant, duration: Duration) {
         let current = a.scroll.and_then(|s| s.at(now)).unwrap_or(0.0);
         // The content jumps by `lines`; start drawn where it was.
         let from = (current - lines as f32 * cell_h).clamp(-4000.0, 4000.0);
-        a.scroll = Some(Offset::new(from, SCROLL, now));
+        a.scroll = Some(Offset::new(from, duration, now));
     }
 
     /// The layout changed: panes move from where they were drawn to their new
@@ -134,6 +154,7 @@ impl Animator {
         let had_panes = panes
             .iter()
             .any(|(id, _)| self.panes.get(id).is_some_and(|a| a.rect.is_some()));
+        let layout_duration = self.duration(LAYOUT);
         for &(id, to) in panes {
             let a = self.panes.entry(id).or_default();
             let from = match (a.rect, a.layout.and_then(|l| l.at(now))) {
@@ -148,7 +169,7 @@ impl Animator {
                 && from != to
             {
                 let off = [from.x - to.x, from.y - to.y, from.w - to.w, from.h - to.h];
-                a.layout = Some(Offset::new(off, LAYOUT, now));
+                a.layout = Some(Offset::new(off, layout_duration, now));
                 self.running = true;
             }
         }
@@ -184,6 +205,8 @@ impl Animator {
         enabled: bool,
         now: Instant,
     ) -> PaneFrame {
+        let cursor_duration = self.duration(CURSOR);
+        let scroll_duration = self.duration(SCROLL);
         let a = self.panes.entry(id).or_default();
         if let Some(old) = a.view.replace(view)
             && old.0 != view.0
@@ -193,7 +216,7 @@ impl Animator {
             let top = |(offset, base): (usize, u64)| base as i64 - offset as i64;
             let lines = (top(old) - top(view)) as isize;
             if lines.unsigned_abs() <= 1000 {
-                Self::scroll_by(a, lines, cell.1, now);
+                Self::scroll_by(a, lines, cell.1, now, scroll_duration);
             }
         }
         if !enabled {
@@ -212,7 +235,7 @@ impl Animator {
                 let current = a.cursor_glide.and_then(|g| g.at(now)).unwrap_or((0.0, 0.0));
                 let dx = (old.0 as f32 - new.0 as f32) * cell.0 + current.0;
                 let dy = (old.1 as f32 - new.1 as f32) * cell.1 + current.1;
-                a.cursor_glide = Some(Offset::new((dx, dy), CURSOR, now));
+                a.cursor_glide = Some(Offset::new((dx, dy), cursor_duration, now));
             } else {
                 a.cursor_glide = None;
             }
@@ -258,21 +281,22 @@ fn add(r: Rect, off: [f32; 4]) -> Rect {
 }
 
 /// Which fade step a blinking cursor is at, `since` its last toggle
-/// (`BLINK_STEPS` = done).
-pub fn blink_step(since: Duration) -> u32 {
-    let step = BLINK_FADE / BLINK_STEPS;
+/// (`BLINK_STEPS` = done). `fade` is the full fade duration (already scaled
+/// by `animation_speed`).
+pub fn blink_step(since: Duration, fade: Duration) -> u32 {
+    let step = fade / BLINK_STEPS;
     ((since.as_nanos() / step.as_nanos()) as u32).min(BLINK_STEPS)
 }
 
 /// When the next fade step is due (`None` once done).
-pub fn next_blink_step(fade_at: Instant, now: Instant) -> Option<Instant> {
-    let step = blink_step(now.saturating_duration_since(fade_at));
-    (step < BLINK_STEPS).then(|| fade_at + BLINK_FADE / BLINK_STEPS * (step + 1))
+pub fn next_blink_step(fade_at: Instant, now: Instant, fade: Duration) -> Option<Instant> {
+    let step = blink_step(now.saturating_duration_since(fade_at), fade);
+    (step < BLINK_STEPS).then(|| fade_at + fade / BLINK_STEPS * (step + 1))
 }
 
 /// Opacity of a blinking cursor `since` its last toggle to `on`.
-pub fn blink_alpha(on: bool, since: Duration) -> f32 {
-    let t = ease(blink_step(since) as f32 / BLINK_STEPS as f32);
+pub fn blink_alpha(on: bool, since: Duration, fade: Duration) -> f32 {
+    let t = ease(blink_step(since, fade) as f32 / BLINK_STEPS as f32);
     if on { t } else { 1.0 - t }
 }
 
@@ -287,6 +311,58 @@ mod tests {
             w,
             h: 100.0,
         }
+    }
+
+    #[test]
+    fn speed_scales_animation_durations() {
+        let now = Instant::now();
+        let cell = (10.0, 20.0);
+        let view = (0, 0);
+        let mut fast = Animator::default();
+        fast.set_speed(2.0);
+        fast.pane(1, Some((0, 0)), view, cell, true, now);
+        fast.pane(1, Some((10, 0)), view, cell, true, now);
+        // 90 ms base / 2 = 45 ms.
+        let mid = fast.pane(
+            1,
+            Some((10, 0)),
+            view,
+            cell,
+            true,
+            now + Duration::from_millis(30),
+        );
+        assert!(mid.cursor_px.is_some());
+        let done = fast.pane(
+            1,
+            Some((10, 0)),
+            view,
+            cell,
+            true,
+            now + Duration::from_millis(46),
+        );
+        assert!(done.cursor_px.is_none());
+
+        let mut normal = Animator::default();
+        normal.pane(1, Some((0, 0)), view, cell, true, now);
+        normal.pane(1, Some((10, 0)), view, cell, true, now);
+        let still = normal.pane(
+            1,
+            Some((10, 0)),
+            view,
+            cell,
+            true,
+            now + Duration::from_millis(60),
+        );
+        assert!(still.cursor_px.is_some());
+    }
+
+    #[test]
+    fn blink_fade_uses_the_scaled_duration() {
+        let fade = Duration::from_millis(60);
+        assert_eq!(blink_step(Duration::from_millis(20), fade), 1);
+        assert_eq!(blink_step(Duration::from_millis(40), fade), 2);
+        assert_eq!(blink_step(Duration::from_millis(60), fade), BLINK_STEPS);
+        assert_eq!(blink_alpha(true, fade, fade), 1.0);
     }
 
     #[test]
@@ -371,8 +447,8 @@ mod tests {
 
     #[test]
     fn blink_fades() {
-        assert_eq!(blink_alpha(true, Duration::ZERO), 0.0);
-        assert_eq!(blink_alpha(true, BLINK_FADE), 1.0);
-        assert_eq!(blink_alpha(false, BLINK_FADE), 0.0);
+        assert_eq!(blink_alpha(true, Duration::ZERO, BLINK_FADE), 0.0);
+        assert_eq!(blink_alpha(true, BLINK_FADE, BLINK_FADE), 1.0);
+        assert_eq!(blink_alpha(false, BLINK_FADE, BLINK_FADE), 0.0);
     }
 }

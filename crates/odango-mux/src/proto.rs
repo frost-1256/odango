@@ -43,6 +43,8 @@ pub enum Msg {
         req: u32,
         size: [u16; 4],
         cwd: Option<String>,
+        /// A shell command line to run instead of the shell.
+        command: Option<String>,
     },
     Input {
         pane: PaneId,
@@ -184,13 +186,20 @@ impl Msg {
                     ClientKind::Cli => 2,
                 });
             }
-            Msg::Spawn { req, size, cwd } => {
+            Msg::Spawn {
+                req,
+                size,
+                cwd,
+                command,
+            } => {
                 w.u8(2);
                 w.u32(*req);
                 w.size(*size);
-                w.u8(cwd.is_some() as u8);
-                if let Some(c) = cwd {
-                    w.str(c);
+                for s in [cwd, command] {
+                    w.u8(s.is_some() as u8);
+                    if let Some(s) = s {
+                        w.str(s);
+                    }
                 }
             }
             Msg::Input { pane, bytes } => {
@@ -302,6 +311,11 @@ impl Msg {
                 } else {
                     None
                 },
+                command: if r.u8()? != 0 {
+                    Some(r.string()?)
+                } else {
+                    None
+                },
             },
             3 => Msg::Input {
                 pane: r.u32()?,
@@ -401,11 +415,13 @@ mod tests {
                 req: 7,
                 size: [80, 24, 8, 16],
                 cwd: Some("/tmp".into()),
+                command: Some("htop -d 10".into()),
             },
             Msg::Spawn {
                 req: 8,
                 size: [1, 2, 3, 4],
                 cwd: None,
+                command: None,
             },
             Msg::Input {
                 pane: 3,

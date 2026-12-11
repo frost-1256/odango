@@ -156,10 +156,22 @@ impl Link {
         ok.then(|| String::from_utf8(data).ok())?
     }
 
-    pub(crate) fn spawn(&self, size: PaneSize, cwd: Option<&Path>) -> io::Result<PaneId> {
+    pub(crate) fn spawn(
+        &self,
+        size: PaneSize,
+        cwd: Option<&Path>,
+        command: Option<&str>,
+    ) -> io::Result<PaneId> {
         let cwd = cwd.and_then(|c| c.to_str()).map(str::to_owned);
+        let command = command.map(str::to_owned);
         let size = [size.cols, size.rows, size.cell_width, size.cell_height];
-        match self.request(|req| Msg::Spawn { req, size, cwd }, Duration::from_secs(10)) {
+        let spawn = |req| Msg::Spawn {
+            req,
+            size,
+            cwd,
+            command,
+        };
+        match self.request(spawn, Duration::from_secs(10)) {
             Some((true, data)) => data
                 .try_into()
                 .map(u32::from_le_bytes)
@@ -678,19 +690,25 @@ impl Server {
                 }
                 self.send(id, &Msg::Ready);
             }
-            Msg::Spawn { req, size, cwd } => {
-                let reply = match self.spawn(size, cwd.as_deref().map(Path::new)) {
-                    Ok(pane) => Msg::Reply {
-                        req,
-                        ok: true,
-                        data: pane.to_le_bytes().to_vec(),
-                    },
-                    Err(e) => Msg::Reply {
-                        req,
-                        ok: false,
-                        data: e.to_string().into_bytes(),
-                    },
-                };
+            Msg::Spawn {
+                req,
+                size,
+                cwd,
+                command,
+            } => {
+                let reply =
+                    match self.spawn(size, cwd.as_deref().map(Path::new), command.as_deref()) {
+                        Ok(pane) => Msg::Reply {
+                            req,
+                            ok: true,
+                            data: pane.to_le_bytes().to_vec(),
+                        },
+                        Err(e) => Msg::Reply {
+                            req,
+                            ok: false,
+                            data: e.to_string().into_bytes(),
+                        },
+                    };
                 self.send(id, &reply);
             }
             Msg::Input { pane, bytes } => {
@@ -771,7 +789,12 @@ impl Server {
         false
     }
 
-    fn spawn(&mut self, size: [u16; 4], cwd: Option<&Path>) -> io::Result<PaneId> {
+    fn spawn(
+        &mut self,
+        size: [u16; 4],
+        cwd: Option<&Path>,
+        command: Option<&str>,
+    ) -> io::Result<PaneId> {
         let size = PaneSize {
             cols: size[0].max(1),
             rows: size[1].max(1),
@@ -783,9 +806,12 @@ impl Server {
             ("ODANGO_SESSION", OsStr::new(&self.name)),
             ("ODANGO_PANE", OsStr::new(&next)),
         ];
-        let pane = self
-            .mux
-            .spawn_pane_env(self.opts.shell.as_deref(), size, cwd, &env)?;
+        let pane = match command {
+            Some(c) => self.mux.spawn_command(c, size, cwd, &env)?,
+            None => self
+                .mux
+                .spawn_pane_env(self.opts.shell.as_deref(), size, cwd, &env)?,
+        };
         if let (Some(colors), Some(p)) = (&self.colors, self.mux.pane(pane))
             && let Ok(table) = <[[u8; 3]; odango_term::COLOR_COUNT]>::try_from(colors.clone())
         {
@@ -912,7 +938,7 @@ impl Server {
                     .ok_or("the pane is in no tab")?;
                 let cwd = self.mux.pane(pane).and_then(|p| p.cwd());
                 let new = self
-                    .spawn(self.size_of(pane), cwd.as_deref())
+                    .spawn(self.size_of(pane), cwd.as_deref(), None)
                     .map_err(|e| e.to_string())?;
                 self.tabs[ti].set_active(pane);
                 self.tabs[ti].split(split, new);
@@ -930,7 +956,7 @@ impl Server {
                     .target(None)
                     .map(|p| self.size_of(p))
                     .unwrap_or([80, 24, 0, 0]);
-                let new = self.spawn(size, None).map_err(|e| e.to_string())?;
+                let new = self.spawn(size, None, None).map_err(|e| e.to_string())?;
                 let id = self.tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
                 self.tabs.push(Tab::new(id, new));
                 self.active_tab = self.tabs.len() - 1;
@@ -1076,6 +1102,13 @@ mod tests {
         assert_eq!(b.mux.pane(pane).unwrap().lock_term().cols(), 30);
         // (Both copies get the same bytes; one may be further along.)
         wait_for(&rx2, || screen(&b.mux, pane) == screen(&a.mux, pane));
+        // Resized and straight back before the server answered (split then
+        // zoom): the copy still shows the old size, the second one counts.
+        let p = a.mux.pane(pane).unwrap();
+        p.resize(PaneSize { cols: 20, ..size });
+        p.resize(PaneSize { cols: 30, ..size });
+        p.write(b"echo co''ls; tput cols\n");
+        wait_for(&rx, || screen(&a.mux, pane).contains("cols\n30\n"));
         assert_eq!(a.mux.pane(pane).unwrap().foreground_job(), None);
         assert_eq!(
             a.mux.pane(pane).unwrap().cwd(),

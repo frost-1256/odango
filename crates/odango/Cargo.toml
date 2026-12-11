@@ -40,3 +40,5 @@ unicode-width = "0.2.3"
 wayland-client = "0.31.15"
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+# The module protocol (JSON lines, src/modules.rs).
+serde_json = "1.0.140"

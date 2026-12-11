@@ -1,0 +1,6 @@
+# odango module example: copy this directory to ~/.config/odango/modules/hud
+run = "python3 main.py"
+events = ["command_finished", "focus_changed", "copy"]
+
+[actions]
+toggle = "Toggle the pane HUD"

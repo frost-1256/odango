@@ -1,5 +1,9 @@
 /// A terminal color as written by the application. Resolved to RGB by the renderer.
+///
+/// `repr(u8)`: a tag byte (0, 1, 2) then the variant's bytes, so
+/// [`cell_bits`] can build a cell's bytes itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
 pub enum Color {
     #[default]
     Default,
@@ -100,7 +104,6 @@ impl std::ops::BitOr for Flags {
 /// One cell of the grid.
 ///
 /// Prototype layout is 16 bytes; the design target is 8 (see `docs/DESIGN.md` §4.8).
-/// `repr(C)` with `ch` first and no padding, for [`CellTemplate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Cell {
@@ -116,6 +119,47 @@ pub struct Cell {
 const _: () = assert!(std::mem::size_of::<Cell>() == 16);
 const _: () = assert!(std::mem::offset_of!(Cell, ch) == 0);
 
+const _: () = assert!(std::mem::offset_of!(Cell, fg) == 4);
+const _: () = assert!(std::mem::offset_of!(Cell, bg) == 8);
+const _: () = assert!(std::mem::offset_of!(Cell, flags) == 12);
+const _: () = assert!(std::mem::offset_of!(Cell, ul) == 14);
+const _: () = assert!(std::mem::size_of::<Color>() == 4);
+
+/// The bytes of `c` as a `u128` (little-endian), built from its fields.
+///
+/// Reading a `Cell` as an integer directly would read the padding inside
+/// `Color` (uninitialized memory: undefined behavior, and an optimized
+/// build did miscompile around it). These bits are fully initialized, and
+/// turning them back into a `Cell` ([`from_bits`]) is sound: they are a
+/// valid `Cell`'s representation (tags 0–2, the variant's bytes after it).
+#[inline]
+pub(crate) fn cell_bits(c: &Cell) -> u128 {
+    #[inline]
+    fn color(c: Color) -> u128 {
+        match c {
+            Color::Default => 0,
+            Color::Indexed(n) => 1 | (n as u128) << 8,
+            Color::Rgb(r, g, b) => 2 | (r as u128) << 8 | (g as u128) << 16 | (b as u128) << 24,
+        }
+    }
+    c.ch as u128
+        | color(c.fg) << 32
+        | color(c.bg) << 64
+        | (c.flags.0 as u128) << 96
+        | (c.ul as u128) << 112
+}
+
+/// The cell whose bits are `bits`.
+///
+/// # Safety
+/// `bits` must come from [`cell_bits`], with at most an ASCII character
+/// ORed into an empty `ch`.
+#[inline]
+pub(crate) unsafe fn from_bits(bits: u128) -> Cell {
+    // SAFETY: per the caller, a valid `Cell`'s bytes (see `cell_bits`).
+    unsafe { std::mem::transmute::<u128, Cell>(bits) }
+}
+
 /// A cell's bits with the character left out, for writing runs of ASCII:
 /// each cell is then one OR and one 16-byte store.
 #[derive(Clone, Copy)]
@@ -126,23 +170,20 @@ impl CellTemplate {
     #[inline]
     pub(crate) fn new(cell: Cell) -> Self {
         debug_assert_eq!(cell.ch, '\0');
-        // SAFETY: `Cell` is 16 bytes with no padding (asserted above), so
-        // every byte is initialized.
-        Self(unsafe { std::mem::transmute::<Cell, u128>(cell) })
+        Self(cell_bits(&cell))
     }
 
     #[inline]
     pub(crate) fn with_ascii(self, b: u8) -> Cell {
         debug_assert!(b.is_ascii());
-        // SAFETY: only the `ch` field (offset 0, little-endian on every
-        // target odango supports) changes, from '\0' to an ASCII char; all
-        // other fields keep the valid values from `new`.
-        unsafe { std::mem::transmute::<u128, Cell>(self.0 | b as u128) }
+        // SAFETY: bits from `cell_bits` with `ch` going from '\0' to an
+        // ASCII character.
+        unsafe { from_bits(self.0 | b as u128) }
     }
 }
 
 #[cfg(target_endian = "big")]
-compile_error!("CellTemplate assumes a little-endian target");
+compile_error!("cell_bits assumes a little-endian target");
 
 impl Default for Cell {
     fn default() -> Self {
@@ -164,5 +205,47 @@ impl Cell {
             bg: pen.bg,
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod bits_tests {
+    use super::*;
+
+    #[test]
+    fn cell_bits_round_trip() {
+        let colors = [
+            Color::Default,
+            Color::Indexed(0),
+            Color::Indexed(255),
+            Color::Rgb(1, 2, 3),
+            Color::Rgb(255, 0, 128),
+        ];
+        for fg in colors {
+            for bg in colors {
+                for ch in ['\0', ' ', 'a', '日', '\u{10ffff}'] {
+                    let c = Cell {
+                        ch,
+                        fg,
+                        bg,
+                        flags: Flags(0x8421),
+                        ul: 300,
+                    };
+                    // SAFETY: bits from `cell_bits`.
+                    assert_eq!(unsafe { from_bits(cell_bits(&c)) }, c);
+                }
+            }
+        }
+        let t = CellTemplate::new(Cell {
+            ch: '\0',
+            ..Cell::default()
+        });
+        assert_eq!(
+            t.with_ascii(b'x'),
+            Cell {
+                ch: 'x',
+                ..Cell::default()
+            }
+        );
     }
 }

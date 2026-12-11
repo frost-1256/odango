@@ -102,6 +102,10 @@
               postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 wrapProgram $out/bin/odango \
                   --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath (runtimeLibs pkgs)}
+              '' + ''
+                # モジュールの例 (home-manager の programs.odango.modules.<名前>.source から参照できる)
+                mkdir -p $out/share/odango
+                cp -r ${./examples/modules} $out/share/odango/modules
               '';
               meta = {
                 description = "A stylish, feature-rich, lightning-fast terminal emulator";
@@ -166,7 +170,62 @@
           touch $out
         '';
         build = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        # home-manager モジュールを、home-manager の代わりの最小限のオプションで評価して中身を確かめる
+        hm-module =
+          let
+            lib = pkgs.lib;
+            eval = lib.evalModules {
+              modules = [
+                self.homeModules.default
+                {
+                  options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
+                  options.assertions = lib.mkOption { type = lib.types.listOf lib.types.unspecified; default = [ ]; };
+                  options.xdg.configFile = lib.mkOption {
+                    type = lib.types.attrsOf (lib.types.submodule { options.source = lib.mkOption { type = lib.types.path; }; });
+                    default = { };
+                  };
+                  config._module.args.pkgs = pkgs;
+                  config.programs.odango = {
+                    enable = true;
+                    package = null;
+                    settings = { keybindings = "tmux"; keys."ctrl+b g" = "git.lazygit"; };
+                    modules.git = {
+                      source = ./examples/modules/git;
+                      run = "python3 main.py";
+                      events = [ "focus_changed" ];
+                      actions.lazygit = "Open lazygit";
+                    };
+                    modules.hello = {
+                      run = [ "./hello" ];
+                      actions.hi = "Say hi";
+                      files.hello.text = "#!/bin/sh\nread l; read l\n";
+                    };
+                    modules.off = { enable = false; run = "x"; };
+                  };
+                }
+              ];
+            };
+            files = eval.config.xdg.configFile;
+            failed = builtins.filter (a: !a.assertion) eval.config.assertions;
+          in
+          assert failed == [ ];
+          assert !(files ? "odango/modules/off");
+          pkgs.runCommand "check-hm-module" { } ''
+            grep -qx 'keybindings = "tmux"' ${files."odango/config.toml".source}
+            git=${files."odango/modules/git".source}
+            test -f $git/main.py
+            grep -q 'events = \["focus_changed"\]' $git/module.toml
+            grep -q 'lazygit = "Open lazygit"' $git/module.toml
+            hello=${files."odango/modules/hello".source}
+            test -x $hello/hello
+            grep -q 'run = \["./hello"\]' $hello/module.toml
+            touch $out
+          '';
       });
+
+      # home-manager モジュール: programs.odango (nix/hm-module.nix)
+      homeModules.default = import ./nix/hm-module.nix self;
+      homeManagerModules.default = self.homeModules.default;
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
     };

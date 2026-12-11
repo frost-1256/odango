@@ -75,7 +75,12 @@ enum Backend {
         writer: File,
     },
     /// A pane of a session server; its terminal mirrors the server's.
-    Remote(Arc<session::Link>),
+    Remote {
+        link: Arc<session::Link>,
+        /// The last size asked of the server. The mirrored terminal lags
+        /// behind it, so it cannot tell whether a resize is needed.
+        sent: Mutex<Option<[u16; 4]>>,
+    },
 }
 
 pub struct Pane {
@@ -101,7 +106,7 @@ impl Pane {
             Backend::Local { writer, .. } => {
                 let _ = odango_pty::write_all(writer, bytes);
             }
-            Backend::Remote(link) => link.send(&proto::Msg::Input {
+            Backend::Remote { link, .. } => link.send(&proto::Msg::Input {
                 pane: self.id,
                 bytes: bytes.to_vec(),
             }),
@@ -116,7 +121,7 @@ impl Pane {
             Backend::Local { pty, .. } => {
                 std::fs::read_link(format!("/proc/{}/cwd", pty.child_id())).ok()
             }
-            Backend::Remote(link) => link
+            Backend::Remote { link, .. } => link
                 .query(self.id, proto::Query::Cwd)
                 .map(std::path::PathBuf::from),
         })
@@ -126,7 +131,7 @@ impl Pane {
     pub fn foreground_job(&self) -> Option<String> {
         match &self.backend {
             Backend::Local { pty, .. } => pty.foreground_job(),
-            Backend::Remote(link) => link.query(self.id, proto::Query::ForegroundJob),
+            Backend::Remote { link, .. } => link.query(self.id, proto::Query::ForegroundJob),
         }
     }
 
@@ -156,18 +161,28 @@ impl Pane {
             }
             // The server resizes its terminal and the copy follows, in
             // order with the output (`Msg::Resized`).
-            Backend::Remote(link) => {
-                let same = {
+            Backend::Remote { link, sent } => {
+                let wanted = [size.cols, size.rows, size.cell_width, size.cell_height];
+                let mut sent = sent.lock().unwrap();
+                let mirrored = {
                     let t = self.shared.term.lock().unwrap();
                     (t.cols(), t.rows()) == (size.cols as usize, size.rows as usize)
                         && (size.cell_width == 0
                             || t.cell_size() == (size.cell_width as u32, size.cell_height as u32))
                 };
+                // Skip only when the mirror already has the size and no
+                // other size is on its way (resized there and straight
+                // back: the mirror still shows the old size).
+                let same = mirrored
+                    && sent.is_none_or(|s| {
+                        s == wanted || (size.cell_width == 0 && s[..2] == wanted[..2])
+                    });
                 if !same {
                     link.send(&proto::Msg::Resize {
                         pane: self.id,
-                        size: [size.cols, size.rows, size.cell_width, size.cell_height],
+                        size: wanted,
                     });
+                    *sent = Some(wanted);
                 }
             }
         }
@@ -200,6 +215,8 @@ enum Command {
         shared: Arc<Shared>,
     },
     Remove(PaneId),
+    /// Poll instead of sleeping until then (see [`Mux::expect_output`]).
+    Spin(std::time::Instant),
     Shutdown,
 }
 
@@ -226,6 +243,8 @@ const WAKE_TOKEN: u64 = u64::MAX;
 /// Bytes read from one pane per wakeup before moving to the next (fairness).
 const READ_BUDGET: usize = 4 << 20;
 const READ_BUFFER: usize = 1 << 16;
+/// Stop gathering reads when less than this is left in the buffer.
+const READ_MIN_SPACE: usize = 4 << 10;
 
 impl Mux {
     pub fn new(notify: impl Fn(MuxEvent) + Send + 'static) -> io::Result<Self> {
@@ -256,6 +275,7 @@ impl Mux {
             commands: commands.clone(),
             panes: HashMap::new(),
             notify,
+            spin_until: None,
         };
         let thread = thread::Builder::new()
             .name("odango-io".into())
@@ -300,7 +320,10 @@ impl Mux {
             self.panes.entry(id).or_insert_with(|| Pane {
                 id,
                 shared,
-                backend: Backend::Remote(link.clone()),
+                backend: Backend::Remote {
+                    link: link.clone(),
+                    sent: Mutex::new(None),
+                },
             });
         }
     }
@@ -350,11 +373,29 @@ impl Mux {
         env: &[(&str, &std::ffi::OsStr)],
     ) -> io::Result<PaneId> {
         if let Some(link) = &self.remote {
-            let id = link.spawn(size, cwd)?;
+            let id = link.spawn(size, cwd, None)?;
             self.sync();
             return Ok(id);
         }
         let pty = Pty::spawn_env(program, size, cwd, env)?;
+        self.add_pane(pty, size)
+    }
+
+    /// A pane running a shell command line (`sh -c`) instead of a shell;
+    /// it closes when the command exits.
+    pub fn spawn_command(
+        &mut self,
+        command: &str,
+        size: PaneSize,
+        cwd: Option<&std::path::Path>,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> io::Result<PaneId> {
+        if let Some(link) = &self.remote {
+            let id = link.spawn(size, cwd, Some(command))?;
+            self.sync();
+            return Ok(id);
+        }
+        let pty = Pty::spawn_command(command, size, cwd, env)?;
         self.add_pane(pty, size)
     }
 
@@ -422,6 +463,13 @@ impl Mux {
         self.panes.is_empty()
     }
 
+    /// Input was just sent and output is expected soon (the echo of a
+    /// key): the I/O thread polls instead of sleeping for up to `window`, or
+    /// until output arrives.
+    pub fn expect_output(&self, window: std::time::Duration) {
+        self.send(Command::Spin(std::time::Instant::now() + window));
+    }
+
     fn send(&self, cmd: Command) {
         if let Some(io) = &self.io {
             io.commands.lock().unwrap().push(cmd);
@@ -454,6 +502,7 @@ struct IoThread<N> {
     commands: Arc<Mutex<Vec<Command>>>,
     panes: HashMap<PaneId, IoPane>,
     notify: N,
+    spin_until: Option<std::time::Instant>,
 }
 
 impl<N: Fn(MuxEvent)> IoThread<N> {
@@ -462,7 +511,20 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
         let mut buf = vec![0u8; READ_BUFFER];
         loop {
             events.clear();
-            match epoll::wait(&self.epoll, spare_capacity(&mut events), None) {
+            // Right after input, poll instead of sleeping: the echo is then
+            // seen without the wakeup latency of an idle core.
+            const NOW: rustix::event::Timespec = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let spinning = self
+                .spin_until
+                .is_some_and(|t| std::time::Instant::now() < t);
+            if !spinning {
+                self.spin_until = None;
+            }
+            let timeout = spinning.then_some(&NOW);
+            match epoll::wait(&self.epoll, spare_capacity(&mut events), timeout) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => return,
@@ -517,6 +579,7 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
                         let _ = epoll::delete(&self.epoll, p.reader.as_fd());
                     }
                 }
+                Command::Spin(until) => self.spin_until = Some(until),
                 Command::Shutdown => return false,
             }
         }
@@ -529,33 +592,53 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
         };
         let mut total = 0;
         let mut exited = false;
-        while total < READ_BUDGET {
-            let n = match pane.reader.read(buf) {
-                Ok(0) => {
-                    exited = true;
-                    break;
+        while total < READ_BUDGET && !exited {
+            // A PTY read returns at most a few KiB (often ~1 KiB under a
+            // flood), so gather reads until the PTY is drained or the buffer
+            // is nearly full, and parse them under one lock: fewer lock
+            // round trips and parser entries, warmer caches. Interactive
+            // output is a single read, so this adds no latency.
+            let mut len = 0;
+            let mut drained = false;
+            while len + READ_MIN_SPACE <= buf.len() {
+                match pane.reader.read(&mut buf[len..]) {
+                    Ok(0) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        drained = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // EIO: the child closed the terminal.
+                    Err(_) => {
+                        exited = true;
+                        break;
+                    }
                 }
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // EIO: the child closed the terminal.
-                Err(_) => {
-                    exited = true;
-                    break;
-                }
-            };
-            total += n;
-            let responses = {
-                let mut term = pane.shared.term.lock().unwrap();
-                term.advance(&buf[..n]);
-                if let Some(tap) = &pane.shared.tap {
-                    tap(id, Tapped::Output(&buf[..n]));
-                }
-                term.take_responses()
-            };
-            if !responses.is_empty() {
-                let _ = odango_pty::write_all(&pane.responder, &responses);
             }
+            if len > 0 {
+                total += len;
+                let responses = {
+                    let mut term = pane.shared.term.lock().unwrap();
+                    term.advance(&buf[..len]);
+                    if let Some(tap) = &pane.shared.tap {
+                        tap(id, Tapped::Output(&buf[..len]));
+                    }
+                    term.take_responses()
+                };
+                if !responses.is_empty() {
+                    let _ = odango_pty::write_all(&pane.responder, &responses);
+                }
+            }
+            if drained {
+                break;
+            }
+        }
+        if total > 0 {
+            self.spin_until = None;
         }
         if total > 0 && !pane.shared.wakeup_pending.swap(true, Ordering::AcqRel) {
             (self.notify)(MuxEvent::Wakeup(id));

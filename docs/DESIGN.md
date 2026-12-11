@@ -21,9 +21,11 @@
 ### やらないこと (Non-goals)
 
 - **スクリプト言語の埋め込み (Lua など)**。WezTerm の便利さの多くは Lua に支えられているが、
-  起動時間とイベント処理のたびにコストがかかる。代わりに次の 2 つで同等の便利さを出す。
+  起動時間とイベント処理のたびにコストがかかる。代わりに次の 3 つで同等の便利さを出す。
   - 宣言的な設定 (TOML) + 組み込みアクション + コマンドパレット
   - 外部からの制御 API (`odango cli ...`。Unix ソケット経由)。スクリプトはプロセスの外で書く
+  - モジュール (§8.11): 別プロセスのプログラムが JSON lines でアクション・イベント・操作をやり取りする。
+    入れなければコストはゼロで、入れたぶんの遅さは自己責任
 - tmux の制御モード (`tmux -CC`) との互換 (少なくとも初期は対象外)
 
 ## 2. 数値目標 (暫定)
@@ -50,6 +52,7 @@
 | **マルチプレクサ** | タブ、縦横分割、ズーム、ペインのリサイズと移動 | M3 |
 | | セッションの detach / attach、SSH 先への attach | M6 |
 | | 新しいタブ / ペインで現在のディレクトリを引き継ぐ (OSC 7) | M3 |
+| | タブのドラッグ移動、×ボタン / 中クリックで閉じる | M7 |
 | **テキスト** | True Color、下線のバリエーション (波線・点線、色付き) | M2 |
 | | フォールバックフォント、カラー絵文字、CJK の正しい幅 | M2 |
 | | 書記素クラスタ単位の扱い (mode 2027) | M4 |
@@ -65,12 +68,15 @@
 | | コマンドパレット (全アクションを名前で実行) | M4 |
 | | クイックセレクト / ヒント (URL・パス・ハッシュをキー 1〜2 打で選んでコピーや起動) | M4 |
 | | キーボードだけで操作するコピーモード (vi 風) | M5 |
+| | キーバインドのプリセット (`keybindings = "tmux"` など。tmux 風のプレフィックスキーも) | M7 |
+| | モジュール (別プロセスでアクション・イベント・タブバー表示・ポップアップを足す) | M7 |
 | | ドロップダウン表示 (Quake 風)、ウィンドウ単位のテーマ切り替え | M7 |
 | **設定** | TOML、ホットリロード、同梱テーマ多数、light / dark の自動切り替え | M2 |
 | | 外部制御 API (`odango cli`: ペイン一覧、テキスト送信、分割など) | M6 |
 | | TUI の設定画面 (`odango settings`、コメントを保ったまま保存) | M7 |
 | **見た目** | 透過 / ブラー、余白、非アクティブなペインを暗くする | M5 |
-| | カーソル・スクロール・ペイン操作のアニメーション | M5 |
+| | カーソル・スクロール・ペイン操作のアニメーション、速度と点滅間隔の設定 | M5 |
+| | タブバーの位置・高さ・表示/非表示、タブ幅、ペイン間隔 | M7 |
 | | カスタムシェーダ (後処理の GLSL を設定で指定) | M7 |
 
 ## 4. 速さの設計原則
@@ -489,6 +495,7 @@ padding = 12
 scroll_lines = 3
 cursor_blink = false
 confirm_close = true  # vim などが動いているときは閉じる前に確認する
+enable_modules = false  # モジュール (§8.11) を動かす。オンでも各モジュールは初回に許可を聞く (§8.16)
 # shell = "/bin/zsh"
 
 [colors]              # テーマの上から一部だけ変える
@@ -539,7 +546,7 @@ kitty の問い合わせ / origin モードの CPR) も同じ方法で確認し�
 | ディレクトリ | 新しいタブ / ペインは、フォーカス中のペインのディレクトリでシェルを起動する。OSC 7 を優先し、報告しないシェルでは `/proc/<pid>/cwd` を使う |
 | 描画 | `Scene` (ペインごとの矩形 + タブバー / 境界の矩形 + ラベル) を組み立ててから GPU に渡す。ペインごとに背景・カーソル・選択・変換中文字列を持つ。非フォーカスのペインはカーソルを輪郭で描く |
 
-既定のキーバインド:
+既定のキーバインド (`keybindings = "odango"`。ほかのプリセットは §8.10):
 
 | キー | アクション |
 | --- | --- |
@@ -557,7 +564,7 @@ kitty の問い合わせ / origin モードの CPR) も同じ方法で確認し�
 
 設定ファイルの例 (アクション名は `copy`, `paste`, `paste_primary`, `new_tab`, `close_pane`,
 `next_tab`, `prev_tab`, `goto_tab_N`, `move_tab_left/right`, `split_right/down`,
-`focus_left/right/up/down`, `resize_left/right/up/down`, `toggle_zoom`,
+`focus_left/right/up/down`, `resize_left/right/up/down`, `toggle_zoom`, `close_tab`, `next_pane`, `prev_pane`,
 `font_bigger/smaller/reset`, `scroll_page_up/down`, `scroll_to_top/bottom`):
 
 ```toml
@@ -595,8 +602,7 @@ OSC 2 のタイトルがタブとウィンドウに反映されること、を�
 未確認・持ち越し:
 
 - マウス操作は X11 でだけ確認した (この環境では Wayland にポインタを注入できない)。
-- タブが多いときにタブバーをスクロールする / 省略する仕組みはまだない (はみ出した分は
-  キーボードで移動できる)。
+- タブが多いときにタブバーをスクロールする仕組みは、この時点ではない (§8.9 で追加)。
 - 非表示のタブのベルをタブバーに表示するマーク (§5.3) はまだない。
 
 ### 8.4 M4 の結果 (2026-12-11 完了)
@@ -667,7 +673,7 @@ zsh・bash・fish の実プロセスでテストしている (fish は `ODANGO_T
 | 透過 | `background_opacity` (0〜1) で既定の背景色だけを透かす。色付きのセル、選択、カーソル、文字は不透明のまま。描画をすべて premultiplied alpha に揃えた (シェーダの出力、ブレンド式 `ONE, ONE_MINUS_SRC_ALPHA`、カラー絵文字のアトラス。PNG の絵文字はアトラスに入れる前に premultiply する)。EGL の設定は常にアルファチャンネルを持ち、ウィンドウの opaque region で不透明かどうかをコンポジタに伝える。1 のときは不透明として扱われるのでコンポジタの負担は増えず、設定を変えれば再起動なしで透過と不透明を切り替えられる |
 | ブラー | `background_blur = true` でコンポジタに背面のぼかしを頼む。標準の `ext-background-effect-v1` (niri など) があればそれを使い、なければ winit の `set_blur` (KDE の `org_kde_kwin_blur`)。winit の Wayland 接続に別のイベントキューを作って話す (`src/blur.rs`)。有効なときだけ初回に 1 往復するので、既定 (無効) の起動には影響しない。設定の変更で再起動なしに切り替わる |
 | 非アクティブなペインを暗くする | 分割中、フォーカスのないペインに背景色を `inactive_pane_dim` (既定 0.2) の濃さで重ねる |
-| アニメーション | どれも ease-out で、動いている間だけ vsync ごとに描く (止まれば描画も止まる)。`animation = false` ですべて無効 |
+| アニメーション | どれも ease-out で、動いている間だけ vsync ごとに描く (止まれば描画も止まる)。`animation = false` ですべて無効。`animation_speed` (0.1〜5、2 = 2倍速) でカーソル・スクロール・ペイン・点滅フェードの長さをまとめて変え、`cursor_blink_interval_ms` (既定 530) で点滅の間隔を変えられる |
 | ・カーソル | 移動先へ 90 ms で滑る。点滅はオン / オフを 120 ms・3 段階でフェードする (毎フレーム描くと点滅中の CPU が約 14 倍になったので段階にした) |
 | ・スクロール | ユーザーのスクロール (ホイール、キー、プロンプトジャンプ、検索、コピーモード) で内容が 140 ms で新しい位置へ滑る。表示位置が変わったかどうかを `display_offset` と `history_base` から判定するので、出力が流れてくるときは動かさない。はみ出した行はペインの範囲で切る (CPU 側でクワッドを切り詰める。テクスチャ座標も合わせて縮めるので、glyph が途中で切れても歪まない) |
 | ・ペインのレイアウト | 分割・閉じる・ズーム・キーボードでのリサイズで、ペインが 160 ms で新しい位置と大きさへ動く。新しいペインは分割した境目から伸びてくる。端末の中身は最初から新しい大きさで、動いている矩形で切って描く。ウィンドウのリサイズとタブの切り替えでは動かさない |
@@ -679,6 +685,8 @@ background_opacity = 0.85   # 既定の背景だけを透かす (1 で不透明)
 background_blur = true      # 対応するコンポジタで背面をぼかす
 inactive_pane_dim = 0.2     # フォーカスのないペインを暗くする (0 で無効)
 animation = true            # カーソル・スクロール・ペインのアニメーション
+animation_speed = 1.0       # 2 = 2倍速、0.5 = 半分の速さ
+cursor_blink_interval_ms = 530
 ```
 
 計測 (M1〜M4 と同じ条件):
@@ -702,7 +710,6 @@ Esc での復帰・Enter での確定、コピーモードでの単語選択と�
 
 - X11 では透過もブラーもしない (EGL の設定はウィンドウの visual と別に選んでいるため)。
 - KDE の blur プロトコルの経路は、手元に KDE がないので確かめていない。
-- コピーモードからの検索 (`/`、`n`) はまだない。検索は `Ctrl+Shift+F` で別に使う。
 - タブの切り替えやウィンドウのリサイズのアニメーションはない。
 
 ### 8.6 M6 の結果 (2026-12-11 完了)
@@ -852,7 +859,7 @@ binds { Mod+T { spawn "odango" "quake"; } }
 | --- | --- |
 | 画面 | 代替画面に、外観 / 端末 / ウィンドウの 3 節。テーマは背景・前景・カーソル・ANSI の見本つき。選択行は選択色で全面を塗る |
 | 操作 | `↑`/`↓` または `j`/`k` で移動、`←`/`→` または `h`/`l` で値の変更、Space で切り替え、Enter でテキスト編集 / テーマの切り替え、PgUp/PgDn、Home/End、Tab/Shift+Tab で節の移動。`s` (Ctrl+S) 保存、`r` 再読み込み、`?` ヘルプ、`q` (Ctrl+C) 終了。未保存のまま終了すると確認する |
-| 編集できる値 | `theme`、`font_family`、`font_features`、`font_size`、`padding`、`background_opacity`、`background_blur`、`inactive_pane_dim`、`animation`、`custom_shader`、`custom_shader_animation`、`shell`、`scroll_lines`、`cursor_blink`、`confirm_close`、`shell_integration`、`notify_command_seconds`、`dropdown_height` |
+| 編集できる値 | `theme`、`font_family`、`font_features`、`font_size`、`padding`、`background_opacity`、`background_blur`、`inactive_pane_dim`、`animation`、`custom_shader`、`custom_shader_animation`、`animation_speed`、`tab_bar`、`tab_bar_position`、`tab_bar_height`、`tab_width`、`pane_gap`、`shell`、`scroll_lines`、`cursor_blink`、`cursor_blink_interval_ms`、`confirm_close`、`shell_integration`、`notify_command_seconds`、`dropdown_height`、(8.13 で追加) `background_opacity_cells`、`background_image`、`background_image_opacity`、`background_image_fit`、`line_height`、`cell_width`、`bold_is_bright`、`minimum_contrast`、`cursor_style`、(8.14 で追加) `font_family_bold` / `_italic` / `_bold_italic`、`font_synthetic_style`、`font_variations`、`adjust_baseline`、`adjust_underline_position`、`adjust_stroke_thickness`、`cursor_opacity`、`padding_x`、`padding_y`、`padding_balance`、`window_decorations`、`window_title`、`mouse_hide_while_typing`、(8.16 で追加) `enable_modules` |
 | 保存 | `toml_edit` でファイルをその場で編集するので、コメント・キーの順序・設定画面が知らないキー (`[colors]`、`[keys]` など) はそのまま残る。値の行内コメント (`font_size = 14 # points`) も残す。テキストを空にするとキーを消して既定値に戻す |
 | テーマ | 選択中のテーマで画面自体の色も変わる (プレビュー)。`theme = { dark = …, light = … }` の組は壊さないよう、画面からは変更しない (ファイルで編集する) |
 | 安全 | 一時ファイル + rename で原子的に書き、起動中の odango が書きかけを読まない。シンボリックリンク (dotfiles / home-manager) はリンクのまま、実体を書いてからリンクを作り直す (設定ディレクトリの監視が反応する)。壊れた TOML は読み込みを拒否して、保存で壊さない。Nix ストアなど書き込めない実体はエラーを表示するだけ |
@@ -866,6 +873,443 @@ binds { Mod+T { spawn "odango" "quake"; } }
 (`ODANGO_CONFIG` つき) と同じファイルを設定画面で `odango` → `odango-light` に変えて保存し、
 スクリーンショットのウィンドウ部分がすべて暗色 (237,653 サンプル) からすべて明色 (同じ 237,653) に
 変わることを確かめた。
+
+### 8.9 タブバーと見た目の調整 (2026-12-11、追加機能)
+
+タブをマウスで扱えるようにし、タブバーの見た目を設定できるようにした。
+
+| 項目 | 内容 |
+| --- | --- |
+| 設定 | `tab_bar = "auto" \| "always" \| "never"` (auto は 2 タブ以上で表示)、`tab_bar_position = "top" \| "bottom"`、`tab_bar_height` (論理 px、0 = フォント高 + 8 の自動)、`tab_width` (論理 px、既定 150)、`pane_gap` (論理 px、0 = 隙間なし、既定 3) |
+| タブの操作 | クリックで切り替え、ドラッグで並べ替え (ドラッグ中もその場で順序が変わる、端では自動スクロール)、右端の × で閉じる、中クリックでも閉じる。× はホバーで背景が付く |
+| 閉じる確認 | `confirm_close = true` のとき、そのタブのどれかのペインでシェル以外が動いていれば「Close this tab? "sleep" is still running.」と確認する。動いていなくても複数ペインのタブなら「It has N panes.」と確認する。ローカルのウィンドウを複数タブのまま閉じるときも「N tabs are open.」と確認する (セッションのウィンドウは detach なので確認しない)。対象はタブ ID で覚えるので、確認中に別のタブが閉じても取り違えない |
+| レイアウト | タブバーが上でも下でも、その分だけペインの領域をずらす。高さを固定したときはフォントの高さ未満にしない。タブ幅は固定。はみ出すときはタブバーを横スクロールでき (タブバー上でホイール / トラックパッド、ドラッグ中は端で自動)、タブの切り替え・追加・close ではアクティブなタブが見える位置に寄せる |
+| 設定画面 | `odango settings` に `tab_bar` / `tab_bar_position` の選択行と、`tab_bar_height` / `tab_width` / `pane_gap` の数値行を追加。保存でホットリロードされ、その場でタブバーの位置などが変わる |
+
+確認の方法: X11 (Xwayland + xdotool) で、セッションに 3 タブを作り、
+- タブ 2 のクリックでアクティブが移ること (`odango cli list` で確認)
+- タブ 3 の × でタブ 3 だけが閉じること
+- タブ 1 をタブ 2 の右へドラッグして、順序が `tab 2, tab 1` になり、ドラッグしたタブがアクティブのままであること
+- タブ 1 で `sleep 60` を動かして × を押すと確認が出て、Esc で取り消し、y で閉じること
+- タブバーが下にあり、× が各タブの右端に描かれること (スクリーンショット)
+- 14 タブでタブバーをホイールで左右にスクロールでき、タブを切り替えるとそのタブが見える位置に戻ること
+- 2 ペインのタブを × で閉じると「It has 2 panes.」、2 タブのローカルウィンドウを閉じると「2 tabs are open.」の確認が出ること (Esc で取り消し、y で実行)
+- × のホバーは塗りつぶしではなく、細い下線と × の色だけで表示されること
+
+を確かめた。設定画面で `tab_bar = "always"` / `tab_bar_position = "bottom"` を保存できることも確認。
+Wayland ではポインタを注入できないため、マウス操作の確認は X11 のみ (M3 と同じ)。
+
+### 8.10 キーバインドのプリセット (2026-12-11、追加機能)
+
+`keybindings = "odango" | "tmux" | "wezterm" | "kitty"` で、キーバインド一式を慣れた端末 / マルチプレクサに
+合わせられる。`[keys]` はプリセットの上に重ねて効く。設定画面 (`odango settings`) の Keys 欄でも選べる。
+
+| プリセット | 中身 |
+| --- | --- |
+| `odango` (既定) | 上の表のとおり。プレフィックスなし、Ctrl+Shift 中心 |
+| `tmux` | プレフィックス `Ctrl+B` のあとに、`c` 新しいタブ、`n` `p` 次 / 前のタブ、`0`〜`9` タブへ (0 始まり)、`&` タブを閉じる、`%` 右に分割、`"` 下に分割、`←↑↓→` フォーカス、`Ctrl+←↑↓→` / `Alt+←↑↓→` リサイズ、`z` ズーム、`x` ペインを閉じる、`o` `;` 次 / 前のペイン、`[` コピーモード、`]` 貼り付け、`PageUp` スクロール、`f` 検索、`:` `?` コマンドパレット。フォーカスとリサイズは tmux の `-r` と同じく 500 ms 以内ならプレフィックスなしで繰り返せる。`Ctrl+B` を 2 回でアプリに `Ctrl+B` を送る。割り当てのない 2 打目は捨てる。コピー・貼り付け・フォントなど端末のキー (`Ctrl+Shift+C/V`、`Ctrl+=` など) は odango のものを残す |
+| `wezterm` | WezTerm の既定。`Ctrl+Shift+T` / `W` タブを開く / 閉じる、`Ctrl+Shift+Alt+%` / `"` 分割、`Ctrl+Shift+←↑↓→` フォーカス、`Ctrl+Shift+Alt+←↑↓→` リサイズ、`Ctrl+Shift+Z` ズーム、`Ctrl+Shift+1`〜`9` と `Super+1`〜`9` タブへ、`Ctrl+Shift+F` 検索、`Ctrl+Shift+X` コピーモード、`Ctrl+Shift+Space` クイックセレクト、`Ctrl+Shift+P` パレット |
+| `kitty` | kitty の既定 (kitty_mod = Ctrl+Shift)。kitty の window はペインとして扱う: `Ctrl+Shift+Enter` 分割、`Ctrl+Shift+W` 閉じる、`Ctrl+Shift+]` / `[` 次 / 前のペイン、`Ctrl+Shift+L` ズーム。`Ctrl+Shift+T` / `Q` タブを開く / 閉じる、`Ctrl+Shift+→` / `←` タブ移動、`Ctrl+Shift+.` / `,` タブを動かす、`Ctrl+Shift+Z` / `X` プロンプト間ジャンプ、`Ctrl+Shift+G` 直前の出力をコピー、`Ctrl+Shift+H` 検索、`Ctrl+Shift+E` URL を開く、`Ctrl+Shift+P` のあと `f` `h` `w` `l` `n` でクイックセレクト、`Ctrl+Shift+Escape` パレット |
+
+`[keys]` では 2 打のシーケンスも書ける (`"ctrl+a c" = "new_tab"`)。単独のキーを割り当てる / `"none"` にすると、
+そのキーで始まるシーケンスは消える (`"ctrl+b" = "none"` で `Ctrl+B` をアプリに返す)。
+`%` `"` のような記号は Shift を押して出る文字で書けばよく、キーボード配列 (US / JIS) によらない。
+コマンドパレットのキー表示は `Ctrl+B %` のようにシーケンスも出す。
+
+アクションを 3 つ足した: `close_tab` (確認つきでタブごと閉じる)、`next_pane` / `prev_pane` (順番にフォーカス)。
+
+### 8.11 モジュール (2026-12-11、追加機能)
+
+(モジュールを書く側の仕様をまとめたものは `docs/MODULES.md`。エージェントに渡す前提で英語。)
+
+機能を足すための仕組み。モジュールは**別プロセス**のプログラムで、言語は問わない。odango とは標準入出力の
+JSON lines で話す (1 行 1 オブジェクト。イベントは stdin へ、コマンドは stdout から、stderr は odango の stderr)。
+§1 の「スクリプト言語を埋め込まない」はそのままで、入れたモジュールのぶん遅くなるのは入れた人の自己責任、という線引き。
+
+- **置き場所**: 設定ファイルの隣の `modules/<名前>/module.toml` (名前は `a-z 0-9 _ -`)。起動時に探す
+  (追加・削除はウィンドウを開き直すと反映)。`examples/modules/git` が例
+- **既定でオフ** (§8.16): `enable_modules = true` にしたときだけ探し、入っているモジュールも許可したものしか動かさない
+- **コスト**: オフならディレクトリも読まない。オンでモジュールがなければディレクトリを 1 回読むだけ。プロセスは最初の描画のあと、`start = "lazy"`
+  (既定) なら最初のアクションまで起動しない。イベントを購読するものはウィンドウと一緒に起動する
+- **隔離**: 読み書きはモジュールごとのスレッドで行い、遅い・固まったモジュールでもウィンドウは止まらない。
+  落ちたら stderr に出して止まり、次のアクションで起動し直す。モジュールは自分のプロセスグループで動き、
+  ウィンドウを閉じるとグループごと止める。サンドボックスはない (ユーザーの権限で何でもできる)。だから §8.16 の許可がいる
+
+```toml
+run = "python3 main.py"        # sh -c で、モジュールのディレクトリで動かす。["./main", "-v"] とも書ける
+start = "lazy"                 # "lazy" | "startup"
+events = ["focus_changed", "command_finished"]
+enabled = true
+
+[actions]                      # "git.lazygit" としてキーやパレットから呼べる
+lazygit = "Open lazygit"
+```
+
+`[keys]` に `"ctrl+b g" = "git.lazygit"` と書ける (モジュールより先に設定を読むので、`名前.アクション` の形なら
+受け付け、なければ押しても何もしない)。コマンドパレットには `git: Open lazygit` と出る。
+
+odango → モジュール (イベント):
+
+| `event` | 中身 |
+| --- | --- |
+| `start` | `version` (2。§8.15 で上げた)、`module`、`session`。起動のたびに最初に来る |
+| `action` | `name`、`pane`、`cwd` (フォーカス中のペイン) |
+| `command_finished` | `pane`、`status` (終了コード、OSC 133)、`seconds`、`title` |
+| `pane_opened` / `pane_closed` | `pane` |
+| `focus_changed` | `pane`、`cwd` |
+| `bell` | なし |
+| (返事) | `reply` (コマンドの `id`)、`ok`、`result` または `error` |
+
+モジュール → odango (コマンド、`cmd` で選ぶ。`id` をつけると返事が来る。`pane` を省くとフォーカス中のペイン):
+
+| `cmd` | 引数 → 結果 |
+| --- | --- |
+| `notify` | `title`、`body`: デスクトップ通知 |
+| `status` | `text`: タブバーの右端に出す (`""` で消す。タブバーが出ているときだけ見える) |
+| `send_text` | `pane`、`text`: ペインに入力する |
+| `capture` | `pane` → `text` (画面の文字) |
+| `list` | → `panes` (`pane` `tab` `active` `focused` `title` `cwd`)、`active_tab` |
+| `split` | `direction` (`right` / `down`)、`command`、`cwd` → `pane` |
+| `new_tab` | `command`、`cwd` → `pane` |
+| `popup` | `command`、`cwd` → `pane`: 右に分割してズームする。コマンドが終わると閉じて元に戻る |
+| `focus` / `close` | `pane` |
+| `action` | `name`: 組み込みのアクション (`split_right` など) や他のモジュールのアクション |
+
+`command` は `sh -c` で動かし、シェルの代わりにペインで実行する (終わるとペインが閉じる)。セッションでも
+動くように、プロトコルの `Spawn` に `command` を足した。
+
+できないこと (§8.15 で画面に描くことはできるようになった): 出力やキー入力を表示・送信の前に書き換える (イベントは非同期。やるなら同期の経路が要り、今はない)。
+
+ついでに直したバグ: セッションのペインを「縮めてすぐ戻す」(分割の直後にズームなど) と、クライアントの
+ミラーがまだ古いサイズなので 2 回目のリサイズを送らず、プログラムが小さいサイズのまま残っていた。
+送ったサイズを覚えておき、ミラーと送ったサイズの両方が一致するときだけ省くようにした (テストあり)。
+
+確認: X11 のウィンドウ (セッション) で例の git モジュールを入れ、タブバーの右端にブランチ (` main`) が出ること、
+`Ctrl+B g` (tmux プリセット) で lazygit がズームしたポップアップで開き、`q` で閉じて元のペインに戻ること、
+`cd /tmp` のあとブランチ表示が消えること、パレットに `git: Open lazygit  Ctrl+B g` が出ることを確認。
+読み書き・遅延起動・再起動・古い実行の行を捨てることと、マニフェストの読み込みは単体テスト。
+
+### 8.12 Nix (home-manager) と設定画面の追加 (2026-12-11、追加機能)
+
+**home-manager モジュール** (`nix/hm-module.nix`、flake の `homeModules.default` / `homeManagerModules.default`):
+
+```nix
+# flake の inputs に odango.url = "path:/home/spring/orca/odango" (など) を足し、
+# home-manager の imports に inputs.odango.homeModules.default を入れて:
+programs.odango = {
+  enable = true;
+  settings = {                       # config.toml をそのまま Nix で
+    font_family = "HackGen Console NF";
+    keybindings = "tmux";
+    keys."ctrl+b g" = "git.lazygit";
+  };
+  modules.git = {                    # ~/.config/odango/modules/git
+    source = "${config.programs.odango.package}/share/odango/modules/git";
+    run = "${pkgs.python3}/bin/python3 main.py";   # 書くと module.toml をこの設定から作る
+    events = [ "focus_changed" "command_finished" ];
+    actions.lazygit = "Open lazygit";
+  };
+  modules.hello = {                  # source なしでファイルを直接書いてもよい
+    run = [ "./hello" ];
+    actions.hi = "Say hi";
+    files.hello.text = "#!/bin/sh\n...";
+  };
+};
+```
+
+- パッケージは `share/odango/modules` に例のモジュールを入れる (`source` から参照できる)
+- ストアのファイルは読み取り専用なので、`settings` を Nix で書くと `odango settings` は値を見せるだけで、
+  保存は「Nix で管理されている」と言って断る (シンボリックリンクの先が `/nix/store` かどうかで判定)。
+  Modules ページのオン / オフも同じ。既存の `config.toml` が普通のファイルとしてあると home-manager は
+  上書きしないので、移すときは消すか `home-manager switch -b backup` を使う
+- `nix flake check` の `hm-module` で、home-manager の代わりの最小限のオプションでモジュールを評価し、
+  できたファイル (config.toml、module.toml、実行ビット) を確かめる
+
+**設定画面**:
+
+- `1` / `2` (または `[` / `]`) で Settings と Modules のページを切り替える。Modules ページはモジュールごとに
+  オン / オフ、起動のしかた、コマンド、購読しているイベント、アクションとそのキーを並べ、Space で
+  `module.toml` の `enabled` を切り替える (コメントなどはそのまま。反映はウィンドウを開き直したとき)。
+  読めないモジュールは警告を赤で出す。`r` で探し直す
+- 選んでいる設定の説明を一覧の下に 1 行出す (`font_features` なら `-calt,-liga` で合字なし、`ss01`、`cv02=1`、`zero` など)
+
+**フォント名**: `font_family = "HackGen Console NF Bold"` のようにフォント選択画面の見た目どおりに
+スタイルまで書くと、fontconfig はそういうファミリーがないので黙って別のフォント (Noto Sans、プロポーショナル)
+を選び、文字の間隔が崩れていた。`resolve_family` で、名前どおりのファミリーが見つからないときは末尾の語を
+スタイルに回す (`HackGen Console NF:style=Bold`)。主フォントの検索結果のキャッシュは形式を上げて (`v2`)
+古い結果を捨てる。設定画面でフォント名を入れると、何に決まったか、見つからない・等幅でないときは警告を出す。
+
+**スループットの詰め** (callgrind の命令数、term のみ、M7 比):
+
+| コーパス | M7 | 今 | 差 |
+| --- | --- | --- | --- |
+| ascii | 263M | 170M | −36% |
+| colors | 621M | 399M | −36% |
+| unicode | 664M | 493M | −26% |
+| tui | 338M | 201M | −40% |
+
+- 行の初期化・消去を `slice::fill` から `u128` の書き込みのループ (`grid::fill` / `filled`) にした。最初は倍々の `copy_within` にしたが、
+  消すのは行の書かれた部分 (`occ`) だけで短いことが多く、`memcpy` の呼び出しが 1 行に 7 回ほどになって重かった
+- グラウンド状態の `ESC [ 数字;… 終端` を 1 回で読み切る `csi_whole`。マーカー・中間バイト・引数の上限に当たったら
+  何もせずステートマシンに任せる
+- UTF-8 の検証とデコードを 1 パスに (`decode_utf8`)。おかしなバイトが来たら残りを従来の経路へ。std と突き合わせるテストあり
+- ひらがな・カタカナ・CJK 統合漢字・ハングルの幅は表を引かずに 2 (`char_width`)。unicode-width と一致するテストあり
+- 壁時計 (`feed` 例): colors +40%、tui +52%、unicode +26%。ascii はほぼ変わらない。スクロールバック 1 万行 ×
+  200 桁 × 16 バイト = 32 MB が L3 に乗らずメモリ帯域で決まる (SB=0 で 603 MB/s、1 万で 225 MB/s)。次に効くのは 8 バイトセル (§4.8)
+- 実ウィンドウでの `cat` (64 MiB の ASCII、32 MiB の色付き) は M7 とほぼ同じ (ASCII 0.5 秒前後、色付き 0.2 秒前後)。
+  パーサ以外 (PTY の読み出し、行の確保とスクロールバックへの書き込み) で決まっている
+- 描画は洪水中でもフレームの組み立て 0.2 ms、submit 0.07 ms 程度でボトルネックではない。
+  `ODANGO_TRACE_FRAMES=1` で 1 秒ごとにフレーム数、組み立て / submit / swap の時間、キーを押してから
+  その返事 (エコー) を描いたフレームを swap するまでの時間を stderr に出す
+
+**レイテンシ: swap で待たない**
+
+`SwapInterval::Wait(1)` だと、カーソルのアニメーション (打つたびに 90 ms) が走っている間、毎フレーム
+`swap_buffers` が vsync までメインスレッドを止め、その間キー入力もペインの出力も処理されなかった。
+タイピング中のキーからの swap までが 2 フレーム (約 33 ms) かかっていた (アイドル時は 2 ms)。
+
+- `SwapInterval::DontWait` にして、フレームの間隔は `Pacer` で決める。Wayland は `pre_present_notify` +
+  winit のフレームコールバック待ち、X11 は前のフレームからリフレッシュ間隔が経っていればすぐ、経っていなければ次の枠
+  (`ControlFlow::WaitUntil`) で描く
+- キーを押したあとに来た出力 (エコー) は枠もフレームコールバックも待たずに `Wakeup` を受けたその場で描く
+- 結果 (60 ms 間隔の打鍵、カーソルアニメーションあり): X11 (Xwayland) でキーから swap まで 33 ms → 約 1 ms。
+  Wayland ではキーを送り込めないので出力を受けてから swap までで測って、エコー扱いのとき約 8.5 ms → 約 0.8 ms
+- 洪水中も描画は約 60 fps に収まる (swap は 0.2 ms ほどで返る)
+
+**レイテンシ: μs 単位へ** (`ODANGO_TRACE_FRAMES=1` の `key stages` で区間ごとに測る。X11、60 ms 間隔の打鍵、
+画面いっぱいの文字。この機械は省電力設定で値が 2 倍ほど揺れる)
+
+| 区間 | 前 | 後 | やったこと |
+| --- | --- | --- | --- |
+| フレームの組み立て | 270〜660 µs | 25〜50 µs | 下記の行キャッシュ、空白の右側を飛ばす、タブ名のディレクトリをキャッシュ |
+| GL の発行 | 100〜200 µs | 40〜95 µs | 変わった行だけ転送、描画 1 回、バインドは変わったときだけ |
+| メインスレッドの起床 | 25〜90 µs | 4〜11 µs | キーのあと最大 2 ms は `ControlFlow::Poll` |
+| I/O スレッドの起床 | (エコー込み 100〜200) | (エコー込み 45〜140) | キーのあと最大 2 ms は epoll をタイムアウト 0 で回す |
+| キーから swap まで | 0.7〜1.6 ms | 0.37〜0.75 ms | |
+
+- **行キャッシュ**: 描いた行のインスタンスをペイン・行ごとに持ち、行の `Row::version` と、その行に効く他の入力
+  (位置、カーソル、選択、検索ハイライト、ホバー) と、ペイン全体の入力 (色表、セル寸法、グリフアトラスの世代など)
+  が前のフレームと同じなら作り直さない。クラスタや装飾 (リンク、下線色) の表を引くセルがある行は毎回作る
+- **`Row::version`**: グリッドの行を `Rows` (VecDeque の包み) に入れ、`&mut Row` を渡すたび (`IndexMut`、`get_mut`、
+  `iter_mut`、挿入、`reset`、`resize`) にどの行も使ったことのない番号を振る。`DerefMut` を持たせないので、書き換えの経路は
+  どれも番号を振る。最初はセルを `memcmp` で比べていたが、1 フレーム 180 KB 読むのが 60 µs ほどかかった。
+  パーサの命令数は +0.6〜2.1% (アトミックな加算)
+- **GPU の行スロット**: インスタンスバッファを描く順に背景、行の背景、行より上の背景、行の前景、その他の前景、画像の
+  領域に分け、行は固定幅のスロットに置く (余りは全ゼロ = 何も描かないインスタンス)。作り直した行だけ転送し、
+  1 回の draw で全部描く。レイアウトのアニメーションやスムーズスクロールでインスタンスを切り取るフレームは従来どおり全部作る
+- 残りはカーネルとドライバ: PTY の write 約 30 µs、tty のエコー (kworker 経由) 50〜130 µs、Mesa (xe) の `glFlush`
+  約 250 µs、表示要求 約 50 µs。Wayland でも swap に 0.3 ms ほどかかり、ほぼ `glFlush` (コマンドの送出) の固定費
+
+**未定義動作の修正**: `CellTemplate` と行の消去が `Cell` を `transmute` で `u128` として読んでいたが、`Color` には
+パディング (Default で 3 バイト、Indexed で 2 バイト) があり、未初期化のメモリを読む未定義動作だった。行の消去にも
+使ったところで最適化ビルドが壊れ (zsh の起動時に `erase_display` が範囲外で panic、デバッグビルドでは起きない)、
+表に出た。`Color` を `repr(u8)` にして並びを決め、ビット列はフィールドから組み立てる (`cell_bits`)。組み立てたビット列を
+`Cell` に戻すのは有効な表現なので健全。型付きの書き込みにすると ASCII の命令数が 73% 増えたので、この形で速さを保つ。
+
+**セッションのレイアウト変更**: サーバから来たレイアウト (別のクライアントの操作) では端末サイズを変えないが、
+`odango cli split` / `new-tab` で増えたペインは誰もサイズを決めず、ウィンドウ全体の桁数のままだった。
+レイアウトで領域が変わったペインと新しいペインはリサイズする。
+
+**PTY の読み方**: PTY の read は 1 回数 KiB (洪水中は平均 1.2 KiB ほど) しか返さないので、読めなくなるかバッファ
+(64 KiB) がほぼ埋まるまで読みためてから 1 回のロックでパースする。対話的な出力は 1 回の read なので遅れない。
+
+**実ウィンドウでの `cat`** (64 MiB の ASCII、32 MiB の色付き): odango 0.43〜0.52 秒 / 0.22 秒、WezTerm 3.5 秒 / 1.4 秒。
+PTY を Python で読んで捨てるだけで 0.41 秒 / 0.23 秒かかるので、ほぼ PTY の上限。I/O スレッドは約 9 割が
+パースとグリッド (スクロールバックへの書き込み) で、ここから先は 8 バイトセル (§4.8) が要る
+
+### 8.13 背景の透け方と見た目の設定 (2026-12-11、追加機能)
+
+透過をすっきり見せるための修正と、見た目の設定を増やした。
+
+| 項目 | 内容 |
+| --- | --- |
+| 非アクティブなペインの暗転 | これまでは背景色を `inactive_pane_dim` の濃さで上に重ねていたので、透過しているとフォーカスのないペインだけ背景が濃く (不透明に近く) なっていた。重ねるのをやめ、そのペインの文字・色付きセル・カーソル・画像のアルファに `1 - dim` を掛ける。下にある背景へ向かって薄れるので、不透明なら見た目は以前と同じ (背景色との混色)、透過していれば背景の濃さは変わらない。行キャッシュの文脈に入れたので、フォーカスが移ったときだけ行を作り直す |
+| `background_opacity_cells` | `true` で色付きのセル (TUI、`ls` の色、選択) の背景にも `background_opacity` を掛ける。既定は従来どおり不透明。カーソルのブロックは不透明のまま |
+| ぼかしの強さ | クライアントからは指定できない (`ext-background-effect-v1` も KDE のプロトコルもオン / オフだけ)。くっきり透かすなら `background_blur = false`、ぼかしを弱めるなら niri 側の `blur { passes; offset; }` |
+| `background_image` | PNG をテキストの下、背景色の上に描く (`background_image_opacity` 0〜1、`background_image_fit = "cover" \| "contain" \| "stretch" \| "tile" \| "center"`)。相対パスは設定ファイルのディレクトリから。デコードは別スレッド (`UserEvent::BackgroundImage`) なので起動の最初のフレームを遅らせない。描画は画像の領域の末尾に 1 インスタンス置き、テクスチャを差し替えて 1 回描いてから従来の 1 回の描画に戻る。tile のときだけテクスチャを `REPEAT` にする |
+| `line_height` / `cell_width` | セルの高さ・幅をフォントの値の倍数にする (0.5〜3)。増えた高さは上下に半分ずつ振ってベースラインと下線を下げ、幅の増分の半分だけグリフを右へずらして (ラスタライズ時の `left`) 中央に置く。罫線などのスプライトはセル全体に描くのでつながったまま |
+| `cursor_style` | アプリが DECSCUSR で形を決めていないときのカーソル (`block` / `bar` / `underline`)。`CursorShape::Default` を足し、DECSCUSR 0 もそれに戻す (点滅も `cursor_blink` の設定に戻す)。セッションの状態 (スナップショット) では 3 として送る |
+| `bold_is_bright` | 太字の基本 8 色を明るい色にするか (既定 true、従来の動作) |
+| `minimum_contrast` | 文字と背景のコントラスト比 (WCAG、1〜21) の下限。足りない文字を白か黒 (背景とのコントラストが大きく取れる方) へ必要なだけ寄せる (二分探索)。1 で無効 (既定)、セルごとの分岐が 1 つ増えるだけ |
+| UI の色 | `[colors]` に `tab_bar_background`、`tab_active_background`、`tab_active_foreground`、`tab_inactive_foreground`、`split` (ペインの隙間) を追加。指定しなければ従来どおりパレットから混ぜて作る。テーマの上書きにも使える |
+| 設定画面 | 上の設定をすべて Appearance に追加 (説明付き)。どれもホットリロードで反映される |
+
+```toml
+background_opacity = 0.5
+background_blur = false            # くっきり透かす (ぼかしの強さはコンポジタ側)
+background_opacity_cells = true    # 色付きセルも透かす
+background_image = "wall.png"      # PNG
+background_image_opacity = 0.3
+background_image_fit = "cover"
+cursor_style = "bar"
+line_height = 1.15
+cell_width = 1.0
+minimum_contrast = 3.0
+[colors]
+split = "#f4a7b9"
+tab_bar_background = "#2a1f35"
+```
+
+確認の方法: Wayland (niri) で、2 ペインのセッションを作ってスクリーンショットを撮り、背景画像 (cover、0.35)、
+色付きセルの半透明、非アクティブなペインの背景がアクティブなペインと同じ濃さのまま文字だけ薄くなること、bar カーソル、
+`split` の色、`minimum_contrast` で黒い文字が読める明るさになることを確かめた。ユーザーの設定 (0.6、ぼかしあり) でも
+左右のペインの背景の濃さがそろうことを確認。
+
+### 8.14 テーマの追加と Ghostty 並みの設定 (2026-12-11、追加機能)
+
+| 項目 | 内容 |
+| --- | --- |
+| テーマ | 同梱を 10 種から 65 種にした (Dracula、Catppuccin 4 種、Tokyo Night 4 種、Gruvbox 4 種、Rosé Pine 3 種、Kanagawa 3 種、Everforest、One Dark / Light、Monokai / Pro、GitHub 3 種、Ayu 3 種、Nightfox 系、Iceberg、Night Owl、Palenight、Flexoki、VS Code など)。各テーマが端末向けに公開しているパレットをそのまま使う。データは 1 つの表 (`themes.rs` の `THEMES`) で、名前の一覧とずれないことをテストで確かめる。名前に light / latte / dawn / day / lotus が付くものだけが明るい背景であることもテストする |
+| Ghostty のテーマファイル | `themes/<名前>` に Ghostty のテーマファイル (`palette = 0=#…`、`background`、`cursor-color` など) をそのまま置ける。`.toml` (`[colors]` 形式) を先に探す。Ghostty の `~/.config/ghostty/themes`、`$GHOSTTY_RESOURCES_DIR/themes`、XDG データディレクトリの `ghostty/themes` も探すので、Ghostty が入っていればその数百のテーマも名前で使える。`theme = "~/x/foo"` のようにパスも書ける |
+| `odango themes` | 全テーマを色見本 (背景と文字、カーソル、16 色) 付きで並べる。`--light` / `--dark` で絞る |
+| 256 色 | `[colors.palette]` で 0〜255 のどれでも上書き (`200 = "#123456"`)。0〜15 は `ansi` と同じ場所 |
+| 太字・斜体のフェイス | これまで斜体は描いておらず、太字は常に合成だった。スタイルごとにフェイスを持ち、`fc-match 'family:weight=bold'` などで探す。返ってきたフェイスが本当にその太さ・傾きを持つ (OS/2 の weight と style、可変フォントなら名前付きインスタンスの `wght` / `ital` / `slnt`) ときだけ使い、足りない分は合成する (太字は emboldening、斜体は 12° の skew)。`font_family_bold` / `_italic` / `_bold_italic` で別のフォントも指定でき、`font_synthetic_style = false` で合成をやめる。スタイルのフェイスはその文字が初めて出たときに探し、結果はフォントのキャッシュ (§4.4) に入るので、次の起動からは `fc-match` を呼ばない。レンダラーのグリフキャッシュと ASCII 表はスタイル (4 種) ごとにした。合字のシェーピングは主フェイスのグリフ番号なので、自前のフェイスで描く太字・斜体のセルは合字の対象から外す |
+| 可変フォント | `font_variations = ["wght=450"]` で軸の値を主フォントの系列に掛ける。fontconfig が返す名前付きインスタンス (`index >> 16`) も、これまでは既定のインスタンスで描いていたのを、その軸の値で描く |
+| `font_codepoint_map` | `"U+E000-U+F8FF,U+F0000-U+FFFFD" = "Symbols Nerd Font Mono"` のように範囲ごとにフォントを決める。フォールバックより先に見る |
+| メトリクスの微調整 | `adjust_baseline`、`adjust_underline_position`、`adjust_stroke_thickness` (論理 px)。セルの外には出さない |
+| ウィンドウ | `padding_x` / `padding_y` (`padding` の代わり)、`padding_balance` (セルの格子が余らせた分を両側に振って中央に置く)、`window_decorations`、`window_title` (固定のタイトル)、`mouse_hide_while_typing` (文字キーで隠し、マウスを動かすと戻す) |
+| カーソル | `cursor_opacity`。1 未満ではブロックでもセルを反転せず、上に半透明で重ねる |
+| 設定ファイルの分割 | `config_file = ["colors.toml", "?local.toml"]` (Ghostty の `config-file`)。順に読み、テーブルはキーごとにマージ (後のファイルが勝つ)。入れ子も可。`?` 付きはなくてもよい。読んだファイルも監視してホットリロードする |
+| 設定画面 | 単純な値の設定をすべて追加 (説明付き) |
+
+確認の方法: Wayland で Dracula、HackGen Console NF (Bold はあり Italic はない) を使い、太字が Bold のフェイスで、
+斜体と太字斜体が傾いて描かれること、`cursor_opacity = 0.6` のブロックカーソルが半透明になること、`padding_x` /
+`padding_balance` を確かめた。設定キー、インクルード、Ghostty テーマファイル、メトリクスの調整はユニットテストで確認している。
+
+### 8.15 モジュールでできることを増やす (2026-12-11、追加機能)
+
+§8.11 のモジュールが、画面に描く・通知を出す・キーを登録するなどもできるようにした。プロトコルの `version` は 2。
+**レイテンシを増やさない**ための方針は次の 3 つ。
+
+- **非同期のまま**: コマンドは今までどおりモジュールごとのスレッドで読み、フレームとフレームの間にメインスレッドで
+  処理する。キー入力・PTY 読み・描画の経路でモジュールを待つことはない
+- **描くのはデータだけ**: `draw` は「どこに何色の四角と文字か」を渡すだけで、odango がそれを持っておき、
+  毎フレーム数個の四角とラベルにして既存のオーバーレイと一緒に描く。モジュールのコードはフレーム中に動かない。
+  何も描いていなければ空のリストを見るだけ
+- **使わなければ何もしない**: 新しいイベント (`title_changed` `copy` `resize`) は購読しているモジュールがいるときだけ
+  組み立てる。キーの登録はモジュールが 1 つでも登録したときだけ照合する。期限つきの層と通知は
+  次に消える時刻でだけ起こす (タイマーで回したりしない)
+
+新しいコマンド (`pane` を省くとフォーカス中のペイン):
+
+| `cmd` | 引数 → 結果 |
+| --- | --- |
+| `draw` | `layer` (名前、既定 `default`)、`items`、`pane`、`z`、`ms`: 層を描く。同じ名前は置き換え。`pane` を付けると そのペインに付き (見えているときだけ描く)、なければウィンドウの端末領域。`z` が大きいほど上、`ms` で自動で消える |
+| `clear` | `layer`: その層を消す。省くとそのモジュールの層を全部 |
+| `toast` | `text`、`level` (`info` / `good` / `bad`)、`ms` (既定 4000): 右下に積む小さな通知 (最大 5 つ、入らなければ古い方を省く) |
+| `title` | `pane`、`text`: タブのタイトルを上書き (`""` で元に戻す) |
+| `bind` / `unbind` | `key` (`"ctrl+alt+h"` など)、`action`: キーをこのモジュールのアクションにつなぐ。設定のキーより先に見る。`unbind` で `key` を省くと全部外す |
+| `add_action` / `remove_action` | `name`、`title`: 実行中にアクションを足す・消す (パレットに出る。再起動しても残る) |
+| `theme` | `name`: テーマを切り替える。`null` で設定のテーマに戻す |
+| `set_clipboard` | `text`、`which` (`clipboard` / `primary`) |
+| `get_selection` | `pane` → `text` (選択がなければ `null`) |
+| `scroll` | `pane`、`lines` (正で過去へ) または `to` (`top` / `bottom`) |
+| `get_layout` | → `window` (px)、`cell` (px)、`scale`、`panes` (`pane` `x` `y` `w` `h` (px) `cols` `rows` `cursor` `scrolled`) |
+| `capture` | (変更) `lines` を付けるとその行数ぶんスクロールバックも含める |
+
+`items` は 1 層 512 個まで。各要素は:
+
+| キー | 意味 |
+| --- | --- |
+| `type` | `text` (既定) / `rect` (塗り) / `box` (枠、`frame` とも) / `underline` |
+| `text`、`bold` | `text` の中身 |
+| `x` `y` `w` `h` | セル単位 (小数可)。`anchor` の角からのずれ |
+| `anchor` | `top-left` (既定) `top` `top-right` `left` `center` `right` `bottom-left` `bottom` `bottom-right` |
+| `fg` `bg` | `"#rgb"` `"#rrggbb"`、`0`–`255` (パレット)、`foreground` `background` `cursor` `selection` (描くときのテーマの色を使うので、テーマを変えても追従する) |
+| `alpha` | 0–1。1 未満は半透明の四角として描く |
+
+はみ出した分は層の領域 (ペインかウィンドウ) で切る。モジュールが止まったら、その層・通知・タイトル・状態表示は消す
+(キーとアクションは次の起動のために残す)。
+
+新しいイベント:
+
+| `event` | 中身 |
+| --- | --- |
+| `title_changed` | `pane`、`title`。プログラムが付けたタイトルで、モジュールの `title` で上書きしたものは来ない (上書きに反応して上書き、の無限ループを防ぐ) |
+| `copy` | `text`、`primary` |
+| `resize` | `width` `height` (px)、`cols` `rows` |
+
+例: `examples/modules/hud`。起動時に `Ctrl+Alt+H` を登録し、押すとフォーカス中のペインの右上に箱を描く。
+コマンドが終わると終了コードつきの通知 (成功は緑、失敗は赤)、コピーすると通知を出す。
+
+確認: Wayland のウィンドウ (セッション) で、起動時に描くテスト用モジュールと hud を入れ、ウィンドウ下端に半透明の
+四角・枠・文字が、ペインの右上にパレット色の文字が、下線がペインの左上に出ること、通知が右下に積まれ、
+コマンドの終了で hud の通知が出ることをスクリーンショットで確認。`title_changed` が来ること (上書き後は来ないこと) も確認。
+層の解釈・位置合わせ・切り取り・通知の積み方と期限は単体テスト。
+
+### 8.16 モジュールは既定でオフ、動かす前に許可を聞く (2026-12-11、追加機能)
+
+モジュールはユーザーの権限で動くプログラムで、サンドボックスはない。設定を誰かからもらう、dotfiles を pull する、
+といった経路で知らないコードが動くのを防ぐため、**2 段階の同意**にした。
+
+1. **全体のスイッチ** `enable_modules` (既定 `false`)。オフのあいだは `modules/` を読みもせず、プロセスも起こさない。
+   設定の再読み込みでオフにすると、動いているモジュールを全部止め、描いたもの・通知・タイトル・キー・テーマを片付ける。
+   オンにすると、その場で探して許可を確認する
+2. **モジュールごとの許可**。ウィンドウを開いたとき (最初の描画のあと、別スレッドで) モジュールのディレクトリを
+   SHA-256 でハッシュし、許可リストと照らす。許可されていないもの、許可したあとファイルが変わったものは
+   1 つずつ確認ダイアログを出す。ダイアログには名前・ディレクトリ・実行するコマンド・購読するイベントを出す
+
+| キー | 動作 |
+| --- | --- |
+| `a` | 許可して覚える (ハッシュを許可リストに書く) |
+| `o` | このウィンドウでだけ許可 (覚えない) |
+| `n` / `Esc` | 動かさない (次にウィンドウを開くとまた聞く) |
+
+ほかのキー・Enter・クリックでは答えにならない (ダイアログは残る)。また、出てから 0.7 秒はキーを受け付けない。
+起動直後に打っていた Enter や文字が、そのまま「許可」にならないようにするため。閉じる確認とは別物で、閉じる確認が出たら
+そちらを先に聞き、終わると戻ってくる。
+
+- **ハッシュの範囲**: モジュールのディレクトリの全ファイル (名前順) について、相対パス・実行ビット・中身。シンボリック
+  リンクはたどる (home-manager はストアへのリンクで置く)。`.git` と `__pycache__` は自分で変わるので除く。
+  ファイル数 2 万・合計 512 MiB・深さ 16 を超えると「確認できない」として動かさない。SHA-256 は依存を増やさないよう
+  自前で書いた (FIPS 180-4 のテストベクタで確認)
+- **許可リスト**: `$XDG_STATE_HOME/odango/modules.allow` (既定 `~/.local/state/odango/`)。1 行 1 モジュールで
+  「ハッシュ ディレクトリ」。設定とは別の場所に置くので、設定を共有・コピーしても許可はついてこない。パーミッションは 600、
+  一時ファイルに書いて rename する。キーがディレクトリのパスなので、Nix の再ビルドで中身が同じなら聞き直さない
+- **起動のたびに確かめる**: 許可したときのハッシュをモジュールごとに持ち、プロセスを起こす直前 (遅延起動の最初の
+  アクション、落ちたあとの再起動も) に計算し直す。違えば起動せず stderr に出す (新しいウィンドウを開けば聞き直す)
+- **CLI**: `odango modules` で一覧と状態 (許可済み / 変更あり / 未許可 / 無効)、`odango modules allow NAME` で
+  今の中身を許可、`odango modules revoke NAME` (`--all`) で取り消し
+- **設定画面**: Terminal に `enable_modules` を追加。Modules ページはオフのときその旨を出す
+
+守れないもの: モジュールのディレクトリの外にあるもの (`run = "python3 ~/bin/x.py"` の `x.py`、Python のライブラリなど) の
+変更は検知しない。ユーザーと同じ権限で書き換えられる攻撃者 (許可リストも書ける) は防げない。これは「知らないコードを
+黙って動かさない」ための仕組みで、サンドボックスではない。
+
+確認: X11 のウィンドウで、`enable_modules` なしでは何も起動しないこと、オンにすると demo と hud の確認が順に出て、
+`a` で demo が描画を始め許可リストに 1 行だけ書かれ (`o` の hud は書かれない)、次に開くと hud だけ聞かれること、
+Enter では閉じないこと、demo の main.py を 1 行変えると「changed since you allowed it」と聞き直されること、
+動作中に設定を `false` にするとモジュールのプロセスが止まり `true` に戻すと許可済みの demo だけが再開することを確認。
+ハッシュ (テストベクタ、ファイルの変更・追加・実行ビット・`__pycache__` の除外)、許可リストの読み書きとパーミッション、
+ファイルが変わったモジュールが起動しないことは単体テスト。
+
+### 8.17 設定をカテゴリで分ける (2026-12-11、追加機能)
+
+設定画面 (`odango settings`) は項目が増えて Appearance に 20 個以上が並んでいたので、カテゴリで分け直した。
+どのキーがどのカテゴリかは `odango-config` の `categories.rs` の表 1 つで決め、設定画面と保存の両方で使う。
+
+| カテゴリ | キー |
+| --- | --- |
+| Theme | `theme` `bold_is_bright` `minimum_contrast` |
+| Font | `font_family` (`_bold` `_italic` `_bold_italic`) `font_size` `font_features` `font_variations` `font_synthetic_style` `line_height` `cell_width` `adjust_*` |
+| Cursor | `cursor_style` `cursor_opacity` `cursor_blink` `cursor_blink_interval_ms` |
+| Window | `padding` `padding_x` `padding_y` `padding_balance` `window_decorations` `window_title` `dropdown_height` |
+| Background | `background_opacity` `background_opacity_cells` `background_blur` `background_image*` |
+| Tabs & panes | `tab_bar` `tab_bar_position` `tab_bar_height` `tab_width` `pane_gap` `inactive_pane_dim` |
+| Effects | `animation` `animation_speed` `custom_shader` `custom_shader_animation` |
+| Shell & behavior | `shell` `shell_integration` `scroll_lines` `notify_command_seconds` `confirm_close` `mouse_hide_while_typing` |
+| Keys | `keybindings` |
+| Modules | `enable_modules` |
+| Files | `config_file` (設定画面には出さない) |
+
+- **設定画面**: 項目はこの順で並び、タイトルの下にカテゴリの一覧を出して今いるカテゴリを強調する。`Tab` / `Shift+Tab` で
+  カテゴリを移動 (フッターにも出した)。ラベルの列は一番長いキー名に合わせる (`adjust_underline_position` が切れていた)
+- **保存**: 設定画面がファイルに**新しく**足すキーは、同じカテゴリの最後のキーの直後に入れる。同じカテゴリがなければ
+  前のカテゴリの最後のキーの後に `# Font` のような見出しコメントつきで入れ、前のカテゴリもなければ末尾に見出しつきで足す。
+  すでにあるキーの値を変えるときは場所もコメントもそのまま (ユーザーが並べた順は崩さない)。`toml_edit` の安定ソートで、
+  足したキーだけを動かす
+- **漏れ防止**: 設定の読み込み (`parse_table`) が受け付けるトップレベルのキーがどれかのカテゴリに入っていること、
+  設定画面の全項目がカテゴリ順に並ぶことをテストで確かめる
 
 ## 9. 開発ワークフロー
 

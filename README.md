@@ -23,6 +23,22 @@ cargo run --release
 nix build && ./result/bin/odango
 ```
 
+## Nix (home-manager)
+
+```nix
+# inputs.odango.url = "github:…/odango"; home-manager の imports に inputs.odango.homeModules.default
+programs.odango = {
+  enable = true;
+  settings.keybindings = "tmux";
+  settings.enable_modules = true;   # モジュールは既定でオフ。初回はウィンドウで許可を聞かれる
+  modules.git.source = "${config.programs.odango.package}/share/odango/modules/git";
+};
+```
+
+設定とモジュールの詳細は `docs/DESIGN.md` の §8.11 (モジュール)、§8.16 (モジュールの許可) と §8.12 (Nix)。
+`odango modules` で入っているモジュールと許可の状態を確認できる。
+モジュールを書く (エージェントに書かせる) ときの仕様は `docs/MODULES.md`。
+
 ## ライセンス
 
 [GPL-3.0-only](LICENSE)

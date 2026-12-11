@@ -188,9 +188,10 @@ impl<'a> R<'a> {
             wrapped: self.bool()?,
             marks: self.u8()?,
             status: self.u8()?,
+            version: crate::grid::next_version(),
         })
     }
-    pub fn rows(&mut self) -> Option<VecDeque<Row>> {
+    pub fn rows(&mut self) -> Option<crate::grid::Rows> {
         let n = self.len(19)?;
         (0..n).map(|_| self.row()).collect()
     }

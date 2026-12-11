@@ -31,6 +31,7 @@ const SIXEL_IDS: u32 = 0x8000_0000;
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// Decoded image data.
+#[derive(Clone)]
 pub struct Image {
     /// Unique in this process (the renderer's texture cache key).
     pub serial: u64,
@@ -40,7 +41,23 @@ pub struct Image {
     pub rgba: Arc<[u8]>,
 }
 
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("serial", &self.serial)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Image {
+    /// Decode a PNG file's bytes (premultiplied, like images from
+    /// applications).
+    pub fn from_png(data: &[u8]) -> Result<Self, String> {
+        decode_png(data).map_err(|e| e.split_once(':').map_or(e, |(_, m)| m).to_owned())
+    }
+
     fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         Self {
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),

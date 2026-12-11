@@ -71,7 +71,9 @@ pub enum MouseEncoding {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
+    /// The user's choice (DECSCUSR 0, or never set).
     #[default]
+    Default,
     Block,
     Underline,
     Bar,
@@ -119,7 +121,7 @@ impl Default for Modes {
             synchronized: false,
             mouse: MouseMode::Off,
             mouse_encoding: MouseEncoding::X10,
-            cursor_shape: CursorShape::Block,
+            cursor_shape: CursorShape::Default,
             cursor_blink: false,
             kitty_keyboard: 0,
             grapheme_clusters: false,
@@ -258,6 +260,7 @@ fn save_modes(w: &mut crate::snapshot::W, m: &Modes) {
         CursorShape::Block => 0,
         CursorShape::Underline => 1,
         CursorShape::Bar => 2,
+        CursorShape::Default => 3,
     });
     w.u8(m.kitty_keyboard);
 }
@@ -298,6 +301,7 @@ fn load_modes(r: &mut crate::snapshot::R) -> Option<Modes> {
             0 => CursorShape::Block,
             1 => CursorShape::Underline,
             2 => CursorShape::Bar,
+            3 => CursorShape::Default,
             _ => return None,
         },
         kitty_keyboard: r.u8()?,
@@ -764,6 +768,17 @@ fn xterm_colors() -> [[u8; 3]; COLOR_COUNT] {
     c
 }
 
+/// `c.width()`, with the blocks most CJK text is made of answered without
+/// the table lookup: kana, CJK ideographs and Hangul syllables are all
+/// wide (`tests::cjk_widths_match_unicode_width` checks every one).
+#[inline]
+fn char_width(c: char) -> Option<usize> {
+    match c as u32 {
+        0x3041..=0x3096 | 0x30a1..=0x30fa | 0x4e00..=0x9fff | 0xac00..=0xd7a3 => Some(2),
+        _ => c.width(),
+    }
+}
+
 /// DEC special graphics (`ESC ( 0`): line drawing for `_` and `` ` ``..`~`.
 fn dec_graphics(c: char) -> char {
     const TABLE: &[char; 32] = &[
@@ -971,7 +986,7 @@ impl State {
         let row = self.row_mut(y);
         row.touch(cols);
         row.cells[x..].rotate_right(width);
-        row.cells[x..x + width].fill(blank);
+        crate::grid::fill(&mut row.cells[x..x + width], blank);
         // A wide character pushed half off the edge is cut.
         if row.cells[cols - 1].flags.contains(Flags::WIDE) {
             row.cells[cols - 1] = blank;
@@ -1011,7 +1026,7 @@ impl State {
         } else {
             c
         };
-        let width = match c.width() {
+        let width = match char_width(c) {
             // Control characters print nothing.
             None => return,
             Some(0) => {
@@ -1161,7 +1176,7 @@ impl State {
         let to = to.min(self.cols);
         if from < to {
             let row = self.row_mut(y);
-            row.cells[from..to].fill(blank);
+            crate::grid::fill(&mut row.cells[from..to], blank);
             if blank != Cell::default() {
                 row.touch(to);
             }
@@ -1218,7 +1233,7 @@ impl State {
         self.row_mut(y).touch(cols);
         let cells = &mut self.row_mut(y).cells;
         cells[x..].rotate_right(n);
-        cells[x..x + n].fill(blank);
+        crate::grid::fill(&mut cells[x..x + n], blank);
     }
 
     fn delete_chars(&mut self, n: usize) {
@@ -1230,7 +1245,7 @@ impl State {
         let cells = &mut self.row_mut(y).cells;
         cells[x..].rotate_left(n);
         let len = cells.len();
-        cells[len - n..].fill(blank);
+        crate::grid::fill(&mut cells[len - n..], blank);
     }
 
     fn insert_lines(&mut self, n: usize) {
@@ -1833,11 +1848,13 @@ impl Handler for State {
                 // DECSCUSR
                 let style = args.first().copied().unwrap_or(0);
                 self.modes.cursor_shape = match style {
+                    0 => CursorShape::Default,
                     3 | 4 => CursorShape::Underline,
                     5 | 6 => CursorShape::Bar,
                     _ => CursorShape::Block,
                 };
-                self.modes.cursor_blink = matches!(style, 0 | 1 | 3 | 5);
+                // 0 is the user's default, blink included (`cursor_blink`).
+                self.modes.cursor_blink = matches!(style, 1 | 3 | 5);
             }
             ('d', 0, 0) => {
                 let x = self.cursor.x;
@@ -2286,6 +2303,53 @@ mod tests {
     }
 
     #[test]
+    fn row_versions_change_with_the_rows() {
+        let mut t = Term::new(20, 4);
+        t.advance(b"one\r\ntwo\r\n");
+        let v = |t: &Term| {
+            (0..4)
+                .map(|y| t.visible_row(y).version())
+                .collect::<Vec<_>>()
+        };
+        let before = v(&t);
+        // Writing on row 2 changes only row 2.
+        t.advance(b"three");
+        let after = v(&t);
+        assert_eq!(before[..2], after[..2]);
+        assert_ne!(before[2], after[2]);
+        assert_eq!(before[3], after[3]);
+        // Erasing and attribute changes count too.
+        t.advance(b"\x1b[1;1H\x1b[K");
+        assert_ne!(v(&t)[0], after[0]);
+        // Scrolling: every screen position shows a row of another version.
+        let before = v(&t);
+        t.advance(b"\x1b[4;1H\r\n");
+        let after = v(&t);
+        for y in 0..4 {
+            assert_ne!(before[y], after[y], "row {y}");
+        }
+        // Equal versions never hide different contents: a version seen
+        // before is not reused for other cells.
+        let all: std::collections::HashSet<_> = before.iter().chain(&after).collect();
+        assert!(all.len() >= 5);
+    }
+
+    #[test]
+    fn cjk_widths_match_unicode_width() {
+        for r in [
+            0x3041..=0x3096u32,
+            0x30a1..=0x30fa,
+            0x4e00..=0x9fff,
+            0xac00..=0xd7a3,
+        ] {
+            for u in r {
+                let c = char::from_u32(u).unwrap();
+                assert_eq!(char_width(c), c.width(), "U+{u:04X}");
+            }
+        }
+    }
+
+    #[test]
     fn prints_and_wraps() {
         let mut t = Term::new(5, 3);
         t.advance(b"hello world");
@@ -2473,6 +2537,10 @@ mod tests {
         t.advance(b"\x1b[3 q");
         assert_eq!(t.modes().cursor_shape, CursorShape::Underline);
         assert!(t.modes().cursor_blink);
+        // 0: back to the user's shape and blink setting.
+        t.advance(b"\x1b[0 q");
+        assert_eq!(t.modes().cursor_shape, CursorShape::Default);
+        assert!(!t.modes().cursor_blink);
     }
 
     #[test]
