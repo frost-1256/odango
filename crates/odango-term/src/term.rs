@@ -17,6 +17,8 @@ const KITTY_STACK_MAX: usize = 16;
 /// Private Use Area-B). A cell holds one when it has [`Flags::CLUSTER`].
 const CLUSTER_BASE: u32 = 0x10_0000;
 const CLUSTER_MAX: u32 = 0xfffd;
+/// Kitty's Unicode placeholder character (Supplementary Private Use Area-B).
+const PLACEHOLDER_CHAR: char = '\u{10EEEE}';
 
 /// Indices into the dynamic color table beyond the 256 palette entries.
 pub const COLOR_FG: usize = 256;
@@ -1026,22 +1028,28 @@ impl State {
         } else {
             c
         };
-        let width = match char_width(c) {
-            // Control characters print nothing.
-            None => return,
-            Some(0) => {
-                if self.combine(c) && c == '\u{FE0F}' && self.modes.grapheme_clusters {
-                    self.widen_previous();
-                }
-                return;
-            }
-            Some(w) => {
-                if (self.zwj_at.is_some() || is_emoji_modifier(c) || is_regional_indicator(c))
-                    && self.join_wide(c)
-                {
+        let width = if c == PLACEHOLDER_CHAR {
+            // Kitty placeholders are always one cell, whatever the font/table
+            // says about private-use characters.
+            1
+        } else {
+            match char_width(c) {
+                // Control characters print nothing.
+                None => return,
+                Some(0) => {
+                    if self.combine(c) && c == '\u{FE0F}' && self.modes.grapheme_clusters {
+                        self.widen_previous();
+                    }
                     return;
                 }
-                w
+                Some(w) => {
+                    if (self.zwj_at.is_some() || is_emoji_modifier(c) || is_regional_indicator(c))
+                        && self.join_wide(c)
+                    {
+                        return;
+                    }
+                    w
+                }
             }
         };
 
@@ -1096,6 +1104,9 @@ impl State {
             flags,
             ul: pen.ul,
         };
+        if c == PLACEHOLDER_CHAR {
+            row.cells[x].flags.insert(Flags::PLACEHOLDER);
+        }
         if width == 2 {
             let mut spacer_flags = pen.flags.intersection(Flags::STYLE_MASK);
             spacer_flags.insert(Flags::WIDE_SPACER);

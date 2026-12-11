@@ -15,8 +15,309 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::cell::{Color, Flags};
 use crate::snapshot::{R, W};
 use crate::term::{State, Term};
+
+const DIACRITICS: [char; 297] = [
+    '\u{0305}',
+    '\u{030D}',
+    '\u{030E}',
+    '\u{0310}',
+    '\u{0312}',
+    '\u{033D}',
+    '\u{033E}',
+    '\u{033F}',
+    '\u{0346}',
+    '\u{034A}',
+    '\u{034B}',
+    '\u{034C}',
+    '\u{0350}',
+    '\u{0351}',
+    '\u{0352}',
+    '\u{0357}',
+    '\u{035B}',
+    '\u{0363}',
+    '\u{0364}',
+    '\u{0365}',
+    '\u{0366}',
+    '\u{0367}',
+    '\u{0368}',
+    '\u{0369}',
+    '\u{036A}',
+    '\u{036B}',
+    '\u{036C}',
+    '\u{036D}',
+    '\u{036E}',
+    '\u{036F}',
+    '\u{0483}',
+    '\u{0484}',
+    '\u{0485}',
+    '\u{0486}',
+    '\u{0487}',
+    '\u{0592}',
+    '\u{0593}',
+    '\u{0594}',
+    '\u{0595}',
+    '\u{0597}',
+    '\u{0598}',
+    '\u{0599}',
+    '\u{059C}',
+    '\u{059D}',
+    '\u{059E}',
+    '\u{059F}',
+    '\u{05A0}',
+    '\u{05A1}',
+    '\u{05A8}',
+    '\u{05A9}',
+    '\u{05AB}',
+    '\u{05AC}',
+    '\u{05AF}',
+    '\u{05C4}',
+    '\u{0610}',
+    '\u{0611}',
+    '\u{0612}',
+    '\u{0613}',
+    '\u{0614}',
+    '\u{0615}',
+    '\u{0616}',
+    '\u{0617}',
+    '\u{0657}',
+    '\u{0658}',
+    '\u{0659}',
+    '\u{065A}',
+    '\u{065B}',
+    '\u{065D}',
+    '\u{065E}',
+    '\u{06D6}',
+    '\u{06D7}',
+    '\u{06D8}',
+    '\u{06D9}',
+    '\u{06DA}',
+    '\u{06DB}',
+    '\u{06DC}',
+    '\u{06DF}',
+    '\u{06E0}',
+    '\u{06E1}',
+    '\u{06E2}',
+    '\u{06E4}',
+    '\u{06E7}',
+    '\u{06E8}',
+    '\u{06EB}',
+    '\u{06EC}',
+    '\u{0730}',
+    '\u{0732}',
+    '\u{0733}',
+    '\u{0735}',
+    '\u{0736}',
+    '\u{073A}',
+    '\u{073D}',
+    '\u{073F}',
+    '\u{0740}',
+    '\u{0741}',
+    '\u{0743}',
+    '\u{0745}',
+    '\u{0747}',
+    '\u{0749}',
+    '\u{074A}',
+    '\u{07EB}',
+    '\u{07EC}',
+    '\u{07ED}',
+    '\u{07EE}',
+    '\u{07EF}',
+    '\u{07F0}',
+    '\u{07F1}',
+    '\u{07F3}',
+    '\u{0816}',
+    '\u{0817}',
+    '\u{0818}',
+    '\u{0819}',
+    '\u{081B}',
+    '\u{081C}',
+    '\u{081D}',
+    '\u{081E}',
+    '\u{081F}',
+    '\u{0820}',
+    '\u{0821}',
+    '\u{0822}',
+    '\u{0823}',
+    '\u{0825}',
+    '\u{0826}',
+    '\u{0827}',
+    '\u{0829}',
+    '\u{082A}',
+    '\u{082B}',
+    '\u{082C}',
+    '\u{082D}',
+    '\u{0951}',
+    '\u{0953}',
+    '\u{0954}',
+    '\u{0F82}',
+    '\u{0F83}',
+    '\u{0F86}',
+    '\u{0F87}',
+    '\u{135D}',
+    '\u{135E}',
+    '\u{135F}',
+    '\u{17DD}',
+    '\u{193A}',
+    '\u{1A17}',
+    '\u{1A75}',
+    '\u{1A76}',
+    '\u{1A77}',
+    '\u{1A78}',
+    '\u{1A79}',
+    '\u{1A7A}',
+    '\u{1A7B}',
+    '\u{1A7C}',
+    '\u{1B6B}',
+    '\u{1B6D}',
+    '\u{1B6E}',
+    '\u{1B6F}',
+    '\u{1B70}',
+    '\u{1B71}',
+    '\u{1B72}',
+    '\u{1B73}',
+    '\u{1CD0}',
+    '\u{1CD1}',
+    '\u{1CD2}',
+    '\u{1CDA}',
+    '\u{1CDB}',
+    '\u{1CE0}',
+    '\u{1DC0}',
+    '\u{1DC1}',
+    '\u{1DC3}',
+    '\u{1DC4}',
+    '\u{1DC5}',
+    '\u{1DC6}',
+    '\u{1DC7}',
+    '\u{1DC8}',
+    '\u{1DC9}',
+    '\u{1DCB}',
+    '\u{1DCC}',
+    '\u{1DD1}',
+    '\u{1DD2}',
+    '\u{1DD3}',
+    '\u{1DD4}',
+    '\u{1DD5}',
+    '\u{1DD6}',
+    '\u{1DD7}',
+    '\u{1DD8}',
+    '\u{1DD9}',
+    '\u{1DDA}',
+    '\u{1DDB}',
+    '\u{1DDC}',
+    '\u{1DDD}',
+    '\u{1DDE}',
+    '\u{1DDF}',
+    '\u{1DE0}',
+    '\u{1DE1}',
+    '\u{1DE2}',
+    '\u{1DE3}',
+    '\u{1DE4}',
+    '\u{1DE5}',
+    '\u{1DE6}',
+    '\u{1DFE}',
+    '\u{20D0}',
+    '\u{20D1}',
+    '\u{20D4}',
+    '\u{20D5}',
+    '\u{20D6}',
+    '\u{20D7}',
+    '\u{20DB}',
+    '\u{20DC}',
+    '\u{20E1}',
+    '\u{20E7}',
+    '\u{20E9}',
+    '\u{20F0}',
+    '\u{2CEF}',
+    '\u{2CF0}',
+    '\u{2CF1}',
+    '\u{2DE0}',
+    '\u{2DE1}',
+    '\u{2DE2}',
+    '\u{2DE3}',
+    '\u{2DE4}',
+    '\u{2DE5}',
+    '\u{2DE6}',
+    '\u{2DE7}',
+    '\u{2DE8}',
+    '\u{2DE9}',
+    '\u{2DEA}',
+    '\u{2DEB}',
+    '\u{2DEC}',
+    '\u{2DED}',
+    '\u{2DEE}',
+    '\u{2DEF}',
+    '\u{2DF0}',
+    '\u{2DF1}',
+    '\u{2DF2}',
+    '\u{2DF3}',
+    '\u{2DF4}',
+    '\u{2DF5}',
+    '\u{2DF6}',
+    '\u{2DF7}',
+    '\u{2DF8}',
+    '\u{2DF9}',
+    '\u{2DFA}',
+    '\u{2DFB}',
+    '\u{2DFC}',
+    '\u{2DFD}',
+    '\u{2DFE}',
+    '\u{2DFF}',
+    '\u{A66F}',
+    '\u{A67C}',
+    '\u{A67D}',
+    '\u{A6F0}',
+    '\u{A6F1}',
+    '\u{A8E0}',
+    '\u{A8E1}',
+    '\u{A8E2}',
+    '\u{A8E3}',
+    '\u{A8E4}',
+    '\u{A8E5}',
+    '\u{A8E6}',
+    '\u{A8E7}',
+    '\u{A8E8}',
+    '\u{A8E9}',
+    '\u{A8EA}',
+    '\u{A8EB}',
+    '\u{A8EC}',
+    '\u{A8ED}',
+    '\u{A8EE}',
+    '\u{A8EF}',
+    '\u{A8F0}',
+    '\u{A8F1}',
+    '\u{AAB0}',
+    '\u{AAB2}',
+    '\u{AAB3}',
+    '\u{AAB7}',
+    '\u{AAB8}',
+    '\u{AABE}',
+    '\u{AABF}',
+    '\u{AAC1}',
+    '\u{FE20}',
+    '\u{FE21}',
+    '\u{FE22}',
+    '\u{FE23}',
+    '\u{FE24}',
+    '\u{FE25}',
+    '\u{FE26}',
+    '\u{10A0F}',
+    '\u{10A38}',
+    '\u{1D185}',
+    '\u{1D186}',
+    '\u{1D187}',
+    '\u{1D188}',
+    '\u{1D189}',
+    '\u{1D1AA}',
+    '\u{1D1AB}',
+    '\u{1D1AC}',
+    '\u{1D1AD}',
+    '\u{1D242}',
+    '\u{1D243}',
+    '\u{1D244}',
+];
 
 /// Image data kept per screen; the least recently used images without
 /// placements go first beyond this.
@@ -317,6 +618,8 @@ struct Command {
     cell_offset: [u32; 2],
     cols: u32,
     rows: u32,
+    /// `U=1`: Unicode placeholders (no cursor placement).
+    placeholders: bool,
     keep_cursor: bool,
     z: i32,
     delete: u8,
@@ -342,6 +645,7 @@ impl Default for Command {
             cell_offset: [0; 2],
             cols: 0,
             rows: 0,
+            placeholders: false,
             keep_cursor: false,
             z: 0,
             delete: b'a',
@@ -388,6 +692,7 @@ impl Command {
                 b'Y' => c.cell_offset[1] = num(),
                 b'c' => c.cols = num(),
                 b'r' => c.rows = num(),
+                b'U' => c.placeholders = num() != 0,
                 b'C' => c.keep_cursor = num() == 1,
                 b'z' => {
                     c.z = std::str::from_utf8(value)
@@ -666,8 +971,14 @@ impl State {
                     }
                 }
                 let (id, number) = (cmd.id, cmd.number);
+                let placeholders = cmd.placeholders;
                 self.graphics_mut().insert(id, number, image);
-                let result = if cmd.action == b'T' {
+                if placeholders {
+                    // The image itself changed; existing placeholder cells do
+                    // not touch a row.
+                    self.dirty = true;
+                }
+                let result = if cmd.action == b'T' && !placeholders {
                     self.place(&cmd, id)
                 } else {
                     Ok(())
@@ -909,6 +1220,26 @@ impl State {
     }
 }
 
+/// The image id a placeholder cell's foreground color encodes.
+fn placeholder_id(color: Color) -> Option<u32> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r as u32) << 16 | (g as u32) << 8 | b as u32),
+        _ => None,
+    }
+}
+
+/// The image row and column encoded by the diacritics after U+10EEEE.
+fn placeholder_position(text: &str) -> Option<(usize, usize)> {
+    let mut chars = text.chars();
+    if chars.next()? != '\u{10EEEE}' {
+        return None;
+    }
+    let index = |c: char| DIACRITICS.binary_search(&c).ok();
+    let row = chars.next().and_then(index).unwrap_or(0);
+    let col = chars.next().and_then(index).unwrap_or(0);
+    Some((row, col))
+}
+
 impl Term {
     /// The images to draw on the screen and in the scrollback, in drawing
     /// order (lowest `z` first).
@@ -938,6 +1269,69 @@ impl Term {
                 })
             })
             .collect();
+        // Kitty Unicode placeholders: the image is not a placement but is
+        // referenced by cells carrying U+10EEEE. Scanning the cells makes the
+        // image disappear as soon as those cells are overwritten or cleared,
+        // which normal placements do not do.
+        for y in 0..s.rows {
+            let row = self.visible_row(y);
+            let mut x = 0;
+            while x < row.cells.len() {
+                let cell = &row.cells[x];
+                if !cell.flags.contains(Flags::PLACEHOLDER) {
+                    x += 1;
+                    continue;
+                }
+                let id = placeholder_id(cell.fg);
+                let (r, c0) = self
+                    .cluster(cell)
+                    .and_then(placeholder_position)
+                    .unwrap_or((0, 0));
+                let (Some(id), Some(stored)) = (id, id.and_then(|id| g.images.get(&id))) else {
+                    x += 1;
+                    continue;
+                };
+                let (cw, ch) = (s.cell_px.0.max(1), s.cell_px.1.max(1));
+                let img_cols = stored.image.width.div_ceil(cw) as usize;
+                let img_rows = stored.image.height.div_ceil(ch) as usize;
+                if r >= img_rows || c0 >= img_cols {
+                    x += 1;
+                    continue;
+                }
+                let mut end = x + 1;
+                while end < row.cells.len() {
+                    let next = &row.cells[end];
+                    if !next.flags.contains(Flags::PLACEHOLDER) {
+                        break;
+                    }
+                    let next_pos = self
+                        .cluster(next)
+                        .and_then(placeholder_position)
+                        .unwrap_or((0, 0));
+                    if placeholder_id(next.fg) != Some(id) || next_pos != (r, c0 + (end - x)) {
+                        break;
+                    }
+                    end += 1;
+                }
+                let len = end - x;
+                let cols = img_cols.max(c0 + len) as f32;
+                let rows = img_rows.max(r + 1) as f32;
+                out.push(ImageView {
+                    image: &stored.image,
+                    line: y as isize,
+                    col: x,
+                    rect: [0.0, 0.0, len as f32, 1.0],
+                    uv: [
+                        c0 as f32 / cols,
+                        r as f32 / rows,
+                        (c0 + len) as f32 / cols,
+                        (r + 1) as f32 / rows,
+                    ],
+                    z: 0,
+                });
+                x = end;
+            }
+        }
         out.sort_by_key(|v| v.z);
         out
     }
@@ -1239,6 +1633,35 @@ mod tests {
         assert_eq!(&v.image.rgba[..4], &[128, 0, 0, 128]);
         // The cursor goes after the image, on its last row.
         assert_eq!((t.cursor().x, t.cursor().y), (4, 1));
+    }
+
+    #[test]
+    fn unicode_placeholders_follow_cells() {
+        let mut t = term();
+        // 20x40 px = 2x2 cells.
+        let px = b64(&[255u8, 0, 0, 255].repeat(20 * 40));
+        t.advance(format!("\x1b_Ga=T,f=32,s=20,v=40,i=7,U=1,q=2;{px}\x1b\\").as_bytes());
+        assert!(t.images().is_empty(), "U=1 must not place at the cursor");
+        assert_eq!((t.cursor().x, t.cursor().y), (0, 0));
+        // The image id is in the foreground color; row/column are the first
+        // two combining marks (DIACRITICS[0], DIACRITICS[1]).
+        let p =
+            |row: usize, col: usize| format!("\u{10EEEE}{}{}", DIACRITICS[row], DIACRITICS[col]);
+        t.advance(format!("\x1b[38;2;0;0;7m\x1b[1;1H{}{}", p(0, 0), p(0, 1)).as_bytes());
+        t.advance(format!("\x1b[2;1H{}{}\x1b[0m", p(1, 0), p(1, 1)).as_bytes());
+        let images = t.images();
+        assert_eq!(images.len(), 2);
+        assert_eq!((images[0].line, images[0].col), (0, 0));
+        assert_eq!(images[0].rect, [0.0, 0.0, 2.0, 1.0]);
+        assert_eq!(images[0].uv, [0.0, 0.0, 1.0, 0.5]);
+        assert_eq!((images[1].line, images[1].col), (1, 0));
+        assert_eq!(images[1].uv, [0.0, 0.5, 1.0, 1.0]);
+        // Erasing the cells (as yazi does between previews) removes the image.
+        t.advance(b"\x1b[2J");
+        assert!(t.images().is_empty());
+        // The image data is still there for a later set of placeholders.
+        t.advance(format!("\x1b[38;2;0;0;7m\x1b[1;1H{}", p(0, 0)).as_bytes());
+        assert_eq!(t.images().len(), 1);
     }
 
     #[test]

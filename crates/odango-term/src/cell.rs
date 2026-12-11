@@ -31,6 +31,8 @@ impl Flags {
     /// `ch` is an interned grapheme cluster (base + combining marks); see
     /// `Term::cluster`.
     pub const CLUSTER: Self = Self(1 << 10);
+    /// A Kitty Unicode placeholder cell (the image is drawn separately).
+    pub const PLACEHOLDER: Self = Self(1 << 14);
 
     /// Underline style (bits 11-13, see [`UnderlineStyle`]); `UNDERLINE` is
     /// also set whenever the style is not `None`, for a cheap check.

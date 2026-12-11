@@ -828,6 +828,12 @@ impl Renderer {
                     );
                 }
 
+                // Kitty Unicode placeholders are invisible; the image is
+                // drawn from `term.images()`.
+                if cell.flags.contains(Flags::PLACEHOLDER) {
+                    continue;
+                }
+
                 if cell.flags.contains(Flags::UNDERLINE) {
                     let color = match term.underline_color(cell) {
                         Some(c) if !(block_cursor && is_cursor) => colors.color(c),
@@ -950,9 +956,11 @@ impl Renderer {
             let c = &mut cache.rows[slot];
             // Clusters and decorations (links, underline colors) live in
             // tables the cells only index: such rows are always rebuilt.
-            c.valid = !row.cells[..end]
-                .iter()
-                .any(|c| c.flags.contains(Flags::CLUSTER) || c.ul > 256);
+            c.valid = !row.cells[..end].iter().any(|c| {
+                c.flags.contains(Flags::CLUSTER)
+                    || c.flags.contains(Flags::PLACEHOLDER)
+                    || c.ul > 256
+            });
             c.key = key;
             c.highlights.clone_from(&row_highlights);
             c.version = row.version();
