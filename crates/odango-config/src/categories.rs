@@ -82,6 +82,7 @@ pub const CATEGORIES: &[(&str, &[&str])] = &[
             "shell",
             "shell_integration",
             "term",
+            "prewarm",
             "scroll_lines",
             "notify_command_seconds",
             "confirm_close",

@@ -364,6 +364,10 @@ pub struct Config {
     /// programs know what it supports) or any other name, e.g.
     /// `xterm-256color` for software that only knows the common ones.
     pub term: String,
+    /// Keep the next window ready in a background process (GPU driver,
+    /// fonts and shell already started), so `odango` opens in a few
+    /// milliseconds. Costs one idle process.
+    pub prewarm: bool,
     /// Notify when a command that ran at least this long finishes while its
     /// pane is not in view (needs shell integration); 0 turns it off.
     pub notify_command_seconds: f32,
@@ -460,6 +464,7 @@ impl Default for Config {
             enable_modules: false,
             shell_integration: true,
             term: "xterm-odango".to_owned(),
+            prewarm: true,
             notify_command_seconds: 10.0,
             background_opacity: 1.0,
             background_blur: false,
@@ -711,6 +716,7 @@ impl Config {
                     key,
                     &mut w,
                 ),
+                "prewarm" => set(&mut c.prewarm, value.as_bool(), key, &mut w),
                 "notify_command_seconds" => set(
                     &mut c.notify_command_seconds,
                     number(value, 0.0..=86400.0),

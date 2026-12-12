@@ -41,6 +41,12 @@ programs.odango = {
 例は `examples/modules/` の `git`、`hud`、`rainbow` (虹色のグロー枠、`Ctrl+Alt+R`)、
 `dvd` (跳ねる DVD ロゴ、`Ctrl+Alt+D`)、`boom` (打鍵ごとの爆発、`Ctrl+Alt+E`)。
 
+## 起動の速さ (prewarm)
+
+ウィンドウを開くと、次のウィンドウ用の odango が裏で待機します (GPU ドライバとシェルまで用意済み)。
+次の `odango` は数 ms でウィンドウとプロンプトが出ます。待機中のプロセスが 1 つ増えるので、
+不要なら設定で `prewarm = false`。詳細は `docs/DESIGN.md` §8.24。
+
 ## TERM
 
 子プロセスには `TERM=xterm-odango` を渡します (terminfo は odango が自分で用意するので、インストールは不要)。

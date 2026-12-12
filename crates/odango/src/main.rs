@@ -16,6 +16,7 @@ mod quick;
 mod rawterm;
 mod search;
 mod settings;
+mod standby;
 mod tui;
 
 use std::collections::HashMap;
@@ -121,6 +122,8 @@ enum UserEvent {
     ModulesChecked(Vec<CheckedModule>),
     /// Files or text dropped on the window (Wayland, see `dnd`).
     Dropped(dnd::Dropped),
+    /// A launch for this standby, or the order to quit (`standby`).
+    Standby(standby::Event),
 }
 
 struct App {
@@ -150,6 +153,16 @@ struct App {
     module_saved_colors: Option<Box<SavedColors>>,
     /// `-s NAME`: the panes live in session server NAME.
     session: Option<String>,
+    /// `--standby`: waiting for a launch, no window yet (`standby`).
+    standby: Option<standby::Standby>,
+    /// The launch this standby took (its directory and environment are
+    /// passed on to the next standby).
+    launch: Option<standby::Request>,
+    /// The next standby has been started (after the first frame).
+    prewarm_started: bool,
+    /// The environment odango was started with, before it set anything in
+    /// it (`DRIRC_CONFIGDIR`): what its shell and its standby get.
+    initial_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// A palette and the dark / light pair it may come from.
@@ -234,6 +247,9 @@ struct Gfx {
     /// tabs changed in another client).
     keep_sizes: bool,
     first_frame: bool,
+    /// `ODANGO_TRACE_STARTUP`: the first frame showing the shell's prompt
+    /// (cursor moved off the origin) is still to be reported.
+    prompt_pending: bool,
     /// Pane areas in the active tab (from [`Gfx::relayout`]).
     visible: Vec<(PaneId, Rect)>,
     /// Gaps between panes: drawn as dividers, dragged with the mouse.
@@ -323,6 +339,43 @@ impl App {
     /// Follow the command palette: preview the theme under its selection,
     /// go back to the previous colors when it moves away or closes, and
     /// keep a theme that was picked (until the config file changes).
+    /// Standby: become the window of a launch (see `standby`).
+    fn take_launch(&mut self, event_loop: &ActiveEventLoop, request: standby::Request) {
+        if self.standby.is_none() {
+            return;
+        }
+        standby::adopt_stdio(&request.stdio);
+        self.started = request.started;
+        self.trace_startup = request.var("ODANGO_TRACE_STARTUP").is_some();
+        // The shell started ahead fits only the same directory and environment.
+        let own = &self.initial_env;
+        let here = std::env::current_dir().unwrap_or_default();
+        if !request.fits(&here, own) {
+            if self.trace_startup {
+                eprintln!(
+                    "[odango] standby: new shell ({})",
+                    request.differences(&here, own).join(", ")
+                );
+            }
+            self.early_pty = Some(odango_mux::Pty::spawn_with_env(
+                self.config.shell.as_deref().map(std::ffi::OsStr::new),
+                PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                Some(&request.cwd),
+                &request.env,
+            ));
+        }
+        let _ = std::env::set_current_dir(&request.cwd);
+        // Lets the window start the next standby.
+        self.standby = None;
+        self.launch = Some(request);
+        self.resumed(event_loop);
+    }
+
     fn sync_theme(&mut self) {
         let Some(gfx) = &mut self.gfx else { return };
         let old = self.config.clone();
@@ -482,7 +535,10 @@ impl App {
             .with_title("odango")
             .with_inner_size(LogicalSize::new(960.0, 600.0))
             .with_transparent(self.config.background_opacity < 1.0)
-            .with_decorations(self.config.window_decorations);
+            .with_decorations(self.config.window_decorations)
+            // Also spares the client-side frame a `dbus-send` for the
+            // system's light / dark preference.
+            .with_theme(Some(window_theme(&self.config)));
         if self.dropdown {
             // Quake style: the full width of the screen, a fraction of its
             // height, no decorations. Positioning is up to the compositor
@@ -515,6 +571,20 @@ impl App {
             },
             "odango",
         );
+        // A launch handed to a standby brings its own token.
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let attrs = match self
+            .launch
+            .as_ref()
+            .and_then(|l| l.var("XDG_ACTIVATION_TOKEN"))
+            .and_then(|t| t.to_str())
+        {
+            Some(token) => winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(
+                attrs,
+                winit::window::ActivationToken::from_raw(token.to_owned()),
+            ),
+            None => attrs,
+        };
         // Main thread: window, fonts and shell, while the GL thread loads the driver.
         let window = event_loop.create_window(attrs)?;
         self.trace("window");
@@ -681,6 +751,7 @@ impl App {
             animate_layout: false,
             keep_sizes: false,
             first_frame: true,
+            prompt_pending: true,
             visible: Vec::new(),
             gaps: Vec::new(),
             content: Rect::default(),
@@ -832,6 +903,17 @@ fn grid_in(area: Rect, fonts: &FontSet) -> PaneSize {
         rows: ((area.h / m.height as f32) as u16).max(1),
         cell_width: m.width as u16,
         cell_height: m.height as u16,
+    }
+}
+
+/// The window frame's theme (client-side decorations): the palette's.
+fn window_theme(config: &Config) -> winit::window::Theme {
+    let odango_config::Rgb(r, g, b) = config.palette.background;
+    let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+    if luma <= 127.5 {
+        winit::window::Theme::Dark
+    } else {
+        winit::window::Theme::Light
     }
 }
 
@@ -2119,6 +2201,20 @@ impl Gfx {
                 );
             }
         }
+        if trace
+            && self.prompt_pending
+            && self.active().is_some_and(|p| {
+                let term = p.lock_term();
+                let c = term.cursor();
+                (c.x, c.y) != (0, 0)
+            })
+        {
+            self.prompt_pending = false;
+            eprintln!(
+                "[odango] prompt frame: {:.1} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
     }
 
     /// Whether the active pane's cursor is blinking right now.
@@ -2291,6 +2387,7 @@ impl Gfx {
             enable_shell_integration(new);
         }
         if new.palette != old.palette {
+            self.window.set_theme(Some(window_theme(new)));
             let colors = term_colors(new);
             self.mux.set_default_colors(&colors);
             for id in self.mux.pane_ids().collect::<Vec<_>>() {
@@ -4403,7 +4500,8 @@ impl Gfx {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gfx.is_some() {
+        // A standby makes its window when a launch arrives.
+        if self.gfx.is_some() || self.standby.is_some() {
             return;
         }
         match self.init(event_loop) {
@@ -4427,6 +4525,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let UserEvent::Standby(event) = event {
+            match event {
+                standby::Event::Go(request) => self.take_launch(event_loop, request),
+                standby::Event::Quit => event_loop.exit(),
+            }
+            return;
+        }
         let Some(gfx) = &mut self.gfx else { return };
         match event {
             UserEvent::Mux(MuxEvent::Wakeup(id)) => {
@@ -4462,6 +4567,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Dropped(dropped) => gfx.drop_data(dropped),
+            UserEvent::Standby(_) => {}
             UserEvent::ModulesChecked(checked) => {
                 // Unless modules were turned off while they were checked.
                 if self.config.enable_modules {
@@ -4701,6 +4807,23 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = proxy.send_event(UserEvent::ColorScheme(dark));
             });
         }
+        if !self.prewarm_started && !gfx.first_frame && self.config.prewarm {
+            self.prewarm_started = true;
+            let (cwd, env) = match &self.launch {
+                Some(l) => (l.cwd.clone(), l.env.clone()),
+                None => (
+                    std::env::current_dir().unwrap_or_default(),
+                    self.initial_env.clone(),
+                ),
+            };
+            // Out of the way of this window's own shell starting.
+            let _ = std::thread::Builder::new()
+                .name("odango-prewarm".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    standby::spawn_next(&cwd, &env);
+                });
+        }
         if !self.watching_config && !gfx.first_frame {
             self.watching_config = true;
             // The file and those it merges in (`config_file`, as of now).
@@ -4767,6 +4890,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A plain `odango` goes to a prewarmed process if there is one.
+    if args.is_empty() && standby::hand_off() {
+        return Ok(());
+    }
+    let standby = if args.iter().any(|a| a == standby::ARG) {
+        match standby::Standby::lock() {
+            Some(s) => Some(s),
+            // Another one is waiting already.
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     if let Some(result) = cli::run(&args) {
         if let Err(e) = result {
             eprintln!("odango: {e}");
@@ -4806,6 +4942,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    let initial_env: Vec<_> = std::env::vars_os().collect();
     // SAFETY: no other thread exists yet.
     unsafe { gl::skip_drirc_scan() };
     let mut config = Config::load();
@@ -4860,6 +4997,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     trace_at("shell forked");
     event_loop.set_control_flow(ControlFlow::Wait);
+    if let Some(standby) = &standby {
+        let proxy = event_loop.create_proxy();
+        standby
+            .listen(move |event| {
+                let _ = proxy.send_event(UserEvent::Standby(event));
+            })
+            .ok_or("standby: cannot listen")?;
+    }
     let mut app = App {
         font_loader,
         gl_boot,
@@ -4877,6 +5022,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         module_saved_colors: None,
         session,
         dropdown,
+        standby,
+        launch: None,
+        prewarm_started: false,
+        initial_env,
     };
     // `exiting` tears the window down while the display connection is alive.
     event_loop.run_app(&mut app)?;

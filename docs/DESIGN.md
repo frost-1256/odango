@@ -1507,6 +1507,56 @@ macOS / Windows、RTL、スクリーンリーダー、スクロールバー、OS
 dragon-drop からのドロップ (空白と `'` を含むパス)。Wayland は headless の sway に wlr virtual pointer で
 ドラッグして、2 つのパスが引用付きで貼り付けられることを確認 (この確認で上の 2 つの不具合を見つけた)。
 
+### 8.23 起動を M6 の速さに戻す (2026-12-12、性能)
+
+`window_decorations = false` (M9) を設定すると、niri で最初のフレームが 3〜4 ms 遅くなっていた。
+`create_window` の中で約 16 ms 止まり、GL の初期化 (別スレッド) より後に終わっていた。
+
+- 原因: winit は装飾なしのウィンドウでもコンポジタにクライアント側装飾 (CSD) を頼み、niri が CSD を
+  返すと sctk-adwaita の枠を作ってすぐ隠す。枠の作成でボタン配置 (`dbus-send`)、タイトルのフォント
+  (`gsettings`、`fc-match`)、システムの light / dark (`dbus-send`) のために外部コマンドを 4 回起動して
+  待っていた。起動したプロセスは zsh の起動とも CPU を取り合う
+- sctk-adwaita を `vendor/sctk-adwaita` に置き (`[patch.crates-io]`)、ボタン配置とタイトルのフォントを
+  最初に枠を描くときに調べるようにした。隠したままの枠では一度も起動しない (`vendor/sctk-adwaita/ODANGO.md`)
+- ウィンドウのテーマ (`with_theme`) をパレットの背景色の明暗から渡す。枠を描くときも light / dark の
+  `dbus-send` が要らなくなり、装飾ありのときは枠の色がテーマに合う
+- `ODANGO_TRACE_STARTUP=1` に `prompt frame` (シェルのプロンプトが描かれた最初のフレーム) を足した
+
+計測 (実際のデスクトップでは開かず、画面に出ない compositor で): CSD になる headless weston で、ウィンドウの
+作成が中央値 18.8 ms → 2.9 ms (交互に 15 回ずつ)、外部コマンドの起動は 0 回。headless sway (GPU) では
+ユーザーの設定で最初のフレームが中央値 約 20 ms で、M6 と同じ。残りのクリティカルパスは前と同じく
+Mesa の初期化 (約 18 ms)。zsh の設定 (fast-syntax-highlighting、fzf、compinit など) を読み込むため、
+プロンプトが出るのは約 65 ms。
+
+### 8.24 プリウォーム: 次のウィンドウを用意しておく (2026-12-12、性能)
+
+起動の残り (最初のフレームまで約 20 ms、ほぼ Mesa の初期化) と、プロンプトまでの時間 (zsh の設定で
+約 65 ms) は odango の中では縮められない。そこで、終わらせておく。
+
+- ウィンドウが出たあと (最初のフレームから 300 ms 後)、`odango --standby` を裏で起動する。通常の起動と
+  同じく GPU ドライバ・フォント・シェルまで用意し、ウィンドウは作らずにソケット
+  (`$XDG_RUNTIME_DIR/odango/standby-<表示先と設定の場所>-<バイナリ>.sock`) で待つ。ロック
+  (`.lock`、flock) で 1 つだけ
+- 引数なしの `odango` はまずそのソケットにつなぎ、起動時刻 (CLOCK_MONOTONIC)・ディレクトリ・環境変数を
+  送り、stdin / stdout / stderr を SCM_RIGHTS で渡して終わる。standby はウィンドウを作り、渡された
+  stdio を自分の 0〜2 にして普通のウィンドウになり、次の standby を起動する
+- 先に起動したシェルは、起動のディレクトリと環境変数 (`_`、`PWD`、`SHLVL`、`XDG_ACTIVATION_TOKEN` など
+  起動ごとに変わるものを除く) が standby のものと同じときだけ使う。違えばその環境で起動し直す (ウィンドウは
+  速いまま、プロンプトは通常どおり)。次の standby は直前の起動のディレクトリと環境で起動するので、
+  いつも同じ方法 (コンポジタのキー割り当てなど) で開くなら毎回一致する。odango が自分の環境に入れる
+  `DRIRC_CONFIGDIR` などは比べない (起動時の環境を覚えておく)
+- 設定ファイルが standby の起動後に変わっていたら断り、起動側は普通に起動する。別のバイナリ (再ビルド・
+  更新) は別のソケットを使い、新しい standby が同じ表示先の古い standby に終了を頼む
+- `XDG_ACTIVATION_TOKEN` は起動側のものをウィンドウに渡す (`with_activation_token`)
+- `prewarm = false` で無効。`ODANGO_NO_PREWARM=1` でその起動だけ使わない。`-s`、`--dropdown` などの
+  引数付きの起動は使わない
+- 注意: 先に起動したシェルは standby が待っていた間そのままなので、プロンプトの内容 (時刻や git の状態) と、
+  zsh の設定や履歴は standby を起動した時点のもの。`odango` はウィンドウの終了を待たずにすぐ終わる
+
+計測 (headless sway、GPU、ユーザーの設定で zsh): 起動側の開始から、最初のフレーム **3.3〜4.9 ms**
+(12 回)、プロンプトもそのフレームに出ている (通常の起動では最初のフレーム約 20 ms、プロンプト約 65 ms)。
+起動側のプロセスは約 5 ms で終わる。まれに EGL サーフェスの作成が 20 ms ほどかかることがある (6 回中 1 回)。
+
 ## 9. 開発ワークフロー
 
 ```sh

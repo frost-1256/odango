@@ -76,7 +76,19 @@ impl Pty {
         cwd: Option<&std::path::Path>,
         env: &[(&str, &OsStr)],
     ) -> io::Result<Self> {
-        Self::spawn_inner(program, &[], size, cwd, env)
+        Self::spawn_inner(program, &[], size, cwd, env, None)
+    }
+
+    /// [`Pty::spawn_in`] with `base` as the whole environment instead of
+    /// odango's own (a launch handed to a prewarmed process brings its own).
+    /// `SHELL` is taken from `base` too.
+    pub fn spawn_with_env(
+        program: Option<&OsStr>,
+        size: WinSize,
+        cwd: Option<&std::path::Path>,
+        base: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> io::Result<Self> {
+        Self::spawn_inner(program, &[], size, cwd, &[], Some(base))
     }
 
     /// Run a shell command line (`/bin/sh -c COMMAND`) instead of a shell.
@@ -87,7 +99,7 @@ impl Pty {
         env: &[(&str, &OsStr)],
     ) -> io::Result<Self> {
         let args = [OsStr::new("-c"), OsStr::new(command)];
-        Self::spawn_inner(Some(OsStr::new("/bin/sh")), &args, size, cwd, env)
+        Self::spawn_inner(Some(OsStr::new("/bin/sh")), &args, size, cwd, env, None)
     }
 
     fn spawn_inner(
@@ -96,6 +108,7 @@ impl Pty {
         size: WinSize,
         cwd: Option<&std::path::Path>,
         env: &[(&str, &OsStr)],
+        base: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
     ) -> io::Result<Self> {
         let master =
             rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
@@ -113,12 +126,21 @@ impl Pty {
         attrs.input_modes.insert(InputModes::IUTF8);
         termios::tcsetattr(&slave, OptionalActions::Now, &attrs)?;
 
-        let shell = std::env::var_os("SHELL");
+        let shell = match base {
+            Some(base) => base
+                .iter()
+                .find(|(k, _)| k == "SHELL")
+                .map(|(_, v)| v.clone()),
+            None => std::env::var_os("SHELL"),
+        };
         let program = program
             .or(shell.as_deref())
             .unwrap_or(OsStr::new("/bin/sh"));
 
         let mut cmd = Command::new(program);
+        if let Some(base) = base {
+            cmd.env_clear().envs(base.iter().map(|(k, v)| (k, v)));
+        }
         cmd.args(args);
         cmd.stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))

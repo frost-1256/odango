@@ -556,6 +556,14 @@ impl App {
             },
             Row {
                 section: "",
+                key: "prewarm",
+                label: "prewarm",
+                kind: Kind::Bool,
+                value: Value::Bool(config.prewarm),
+                original: Value::Bool(config.prewarm),
+            },
+            Row {
+                section: "",
                 key: "notify_command_seconds",
                 label: "notify_command_seconds",
                 kind: Kind::Float {
@@ -1703,6 +1711,9 @@ fn describe(key: &str) -> &'static str {
         "custom_shader_animation" => "Redraw every frame for shaders that use iTime (costs power).",
         "shell" => "Program for new panes (empty = $SHELL).",
         "term" => "TERM for new panes: xterm-odango (odango's terminfo) or e.g. xterm-256color.",
+        "prewarm" => {
+            "Keep the next window ready in an idle background process: odango opens in a few ms."
+        }
         "scroll_lines" => "Lines per mouse wheel step.",
         "cursor_blink" => "Blink the cursor even when the program doesn't ask for it.",
         "cursor_blink_interval_ms" => "Cursor blink interval in milliseconds.",

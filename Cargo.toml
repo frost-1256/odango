@@ -18,3 +18,9 @@ strip = true
 inherits = "release"
 debug = true
 strip = false
+
+# sctk-adwaita with the button layout and title font (external commands)
+# looked up on the first draw, not when the frame is made: see
+# vendor/sctk-adwaita/ODANGO.md.
+[patch.crates-io]
+sctk-adwaita = { path = "vendor/sctk-adwaita" }
