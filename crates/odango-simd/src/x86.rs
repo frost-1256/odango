@@ -104,3 +104,167 @@ pub fn avx2_text_run(bytes: &[u8]) -> usize {
     // SAFETY: only selected after `is_x86_feature_detected!("avx2")`.
     unsafe { avx2_run(bytes, false) }
 }
+
+// ---- Cells (16-byte elements) ----
+
+#[target_feature(enable = "sse2")]
+unsafe fn sse2_expand_tail(dst: *mut [u8; 16], src: &[u8], t: __m128i) {
+    for (i, &b) in src.iter().enumerate() {
+        // SAFETY: the caller's `dst` has `src.len()` elements.
+        unsafe {
+            _mm_storeu_si128(
+                dst.add(i).cast(),
+                _mm_or_si128(t, _mm_cvtsi32_si128(b as i32)),
+            );
+        }
+    }
+}
+
+pub fn sse2_expand_ascii16(dst: &mut [[u8; 16]], src: &[u8], template: [u8; 16]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: SSE2 is baseline on x86-64; lengths checked above.
+    unsafe {
+        let t = _mm_loadu_si128(template.as_ptr().cast());
+        sse2_expand_tail(dst.as_mut_ptr(), src, t);
+    }
+}
+
+#[target_feature(enable = "sse2")]
+unsafe fn sse2_fill(dst: *mut [u8; 16], len: usize, v: __m128i) {
+    let mut i = 0;
+    // SAFETY: `i + k < len` for every store.
+    unsafe {
+        while i + 4 <= len {
+            _mm_storeu_si128(dst.add(i).cast(), v);
+            _mm_storeu_si128(dst.add(i + 1).cast(), v);
+            _mm_storeu_si128(dst.add(i + 2).cast(), v);
+            _mm_storeu_si128(dst.add(i + 3).cast(), v);
+            i += 4;
+        }
+        while i < len {
+            _mm_storeu_si128(dst.add(i).cast(), v);
+            i += 1;
+        }
+    }
+}
+
+pub fn sse2_fill16(dst: &mut [[u8; 16]], pattern: [u8; 16]) {
+    // SAFETY: SSE2 is baseline on x86-64; `dst` is valid for its length.
+    unsafe {
+        let v = _mm_loadu_si128(pattern.as_ptr().cast());
+        sse2_fill(dst.as_mut_ptr(), dst.len(), v);
+    }
+}
+
+/// Two cells per 32-byte store: byte `2k` of a 16-byte block goes to the
+/// first byte of the low lane, byte `2k + 1` to the first byte of the high
+/// lane; `vpshufb` zeroes the rest, and the template is ORed in.
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_expand(dst: *mut [u8; 16], src: &[u8], t: __m128i) {
+    macro_rules! mask {
+        ($k:expr) => {
+            _mm256_setr_epi8(
+                2 * $k,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                2 * $k + 1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+            )
+        };
+    }
+    let masks = [
+        mask!(0),
+        mask!(1),
+        mask!(2),
+        mask!(3),
+        mask!(4),
+        mask!(5),
+        mask!(6),
+        mask!(7),
+    ];
+    let t2 = _mm256_broadcastsi128_si256(t);
+    let n = src.len();
+    let mut i = 0;
+    // SAFETY: loads stay within `src`, stores within the `n` elements at `dst`.
+    unsafe {
+        while i + 16 <= n {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+            let vv = _mm256_broadcastsi128_si256(v);
+            let d = dst.add(i).cast::<__m256i>();
+            for (k, &m) in masks.iter().enumerate() {
+                _mm256_storeu_si256(d.add(k), _mm256_or_si256(_mm256_shuffle_epi8(vv, m), t2));
+            }
+            i += 16;
+        }
+        sse2_expand_tail(dst.add(i), &src[i..], t);
+    }
+}
+
+pub fn avx2_expand_ascii16(dst: &mut [[u8; 16]], src: &[u8], template: [u8; 16]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: only selected after `is_x86_feature_detected!("avx2")`;
+    // lengths checked above.
+    unsafe {
+        let t = _mm_loadu_si128(template.as_ptr().cast());
+        avx2_expand(dst.as_mut_ptr(), src, t);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_fill(dst: *mut [u8; 16], len: usize, v: __m128i) {
+    let v2 = _mm256_broadcastsi128_si256(v);
+    let mut i = 0;
+    // SAFETY: every store is within the `len` elements at `dst`.
+    unsafe {
+        while i + 8 <= len {
+            let d = dst.add(i).cast::<__m256i>();
+            _mm256_storeu_si256(d, v2);
+            _mm256_storeu_si256(d.add(1), v2);
+            _mm256_storeu_si256(d.add(2), v2);
+            _mm256_storeu_si256(d.add(3), v2);
+            i += 8;
+        }
+        while i + 2 <= len {
+            _mm256_storeu_si256(dst.add(i).cast(), v2);
+            i += 2;
+        }
+        if i < len {
+            _mm_storeu_si128(dst.add(i).cast(), v);
+        }
+    }
+}
+
+pub fn avx2_fill16(dst: &mut [[u8; 16]], pattern: [u8; 16]) {
+    // SAFETY: only selected after `is_x86_feature_detected!("avx2")`.
+    unsafe {
+        let v = _mm_loadu_si128(pattern.as_ptr().cast());
+        avx2_fill(dst.as_mut_ptr(), dst.len(), v);
+    }
+}

@@ -2057,7 +2057,10 @@ mod tests {
     }
 
     fn app(text: &str) -> App {
-        let dir = std::env::temp_dir().join(format!("odango-settings-{}", std::process::id()));
+        // One directory per call: the tests run in parallel.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("odango-settings-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");

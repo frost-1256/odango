@@ -2,7 +2,9 @@
 //!
 //! One I/O thread serves every pane: it waits on all PTYs with epoll, parses
 //! whatever is readable and tells the UI which panes changed
-//! (`docs/DESIGN.md` §5.3). Tabs and splits (M3) build on [`Mux`].
+//! (`docs/DESIGN.md` §5.3). During a flood it only reads and leaves the
+//! parsing to one parser thread, so the two overlap (§8.25). Tabs and splits
+//! (M3) build on [`Mux`].
 
 pub mod layout;
 pub mod proto;
@@ -13,7 +15,8 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
@@ -245,6 +248,9 @@ const READ_BUDGET: usize = 4 << 20;
 const READ_BUFFER: usize = 1 << 16;
 /// Stop gathering reads when less than this is left in the buffer.
 const READ_MIN_SPACE: usize = 4 << 10;
+/// Buffers handed to the parser thread and not yet parsed, over all panes;
+/// the I/O thread waits for one to free up beyond this.
+const PARSE_QUEUE: usize = 8;
 
 impl Mux {
     pub fn new(notify: impl Fn(MuxEvent) + Send + 'static) -> io::Result<Self> {
@@ -269,6 +275,15 @@ impl Mux {
         )?;
         let commands = Arc::new(Mutex::new(Vec::new()));
 
+        let notify: Notify = Arc::new(Mutex::new(Box::new(notify)));
+        let (jobs, job_rx) = sync_channel(PARSE_QUEUE);
+        let (spare_tx, spare) = std::sync::mpsc::channel();
+        let parser = {
+            let notify = notify.clone();
+            thread::Builder::new()
+                .name("odango-parse".into())
+                .spawn(move || parse_thread(job_rx, spare_tx, notify))?
+        };
         let io = IoThread {
             epoll,
             wake: wake.clone(),
@@ -276,6 +291,9 @@ impl Mux {
             panes: HashMap::new(),
             notify,
             spin_until: None,
+            jobs: Some(jobs),
+            spare,
+            parser: Some(parser),
         };
         let thread = thread::Builder::new()
             .name("odango-io".into())
@@ -490,22 +508,139 @@ impl Drop for Mux {
     }
 }
 
-struct IoPane {
-    reader: File,
-    responder: File,
-    shared: Arc<Shared>,
+type Notify = Arc<Mutex<Box<dyn Fn(MuxEvent) + Send>>>;
+
+fn notify(notify: &Notify, ev: MuxEvent) {
+    (notify.lock().unwrap_or_else(|e| e.into_inner()))(ev);
 }
 
-struct IoThread<N> {
+struct IoPane {
+    reader: File,
+    sink: Arc<Sink>,
+}
+
+/// Where a pane's output goes: shared by the I/O and parser threads.
+struct Sink {
+    id: PaneId,
+    responder: File,
+    shared: Arc<Shared>,
+    /// Buffers of this pane waiting in the parser thread. While any are,
+    /// later output must queue behind them.
+    queued: AtomicUsize,
+}
+
+impl Sink {
+    fn parse(&self, bytes: &[u8]) {
+        let responses = {
+            let mut term = self.shared.term.lock().unwrap();
+            term.advance(bytes);
+            if let Some(tap) = &self.shared.tap {
+                tap(self.id, Tapped::Output(bytes));
+            }
+            term.take_responses()
+        };
+        if !responses.is_empty() {
+            let _ = odango_pty::write_all(&self.responder, &responses);
+        }
+    }
+
+    fn wakeup(&self, notify: &Notify) {
+        if !self.shared.wakeup_pending.swap(true, Ordering::AcqRel) {
+            self::notify(notify, MuxEvent::Wakeup(self.id));
+        }
+    }
+}
+
+enum Job {
+    Parse(Arc<Sink>, Vec<u8>),
+    /// The pane's child exited; sent after its last output.
+    Exited(PaneId),
+}
+
+/// Parses output the I/O thread read during a flood, so that reading (and
+/// the kernel refilling the PTY's small buffer) overlaps with parsing.
+fn parse_thread(jobs: Receiver<Job>, spare: std::sync::mpsc::Sender<Vec<u8>>, notify: Notify) {
+    let fast = fast_cpus();
+    let mut parsed = 0u32;
+    for job in jobs {
+        match job {
+            Job::Parse(sink, buf) => {
+                // Parsing a flood is the one thing here that is CPU-bound for
+                // long, and on a CPU with slow cores the scheduler tends to
+                // leave it on one (half the speed). Set again now and then:
+                // startup gives every thread its CPU mask back once the GPU
+                // driver is loaded, and output may already be flowing.
+                if parsed % 64 == 0
+                    && let Some(fast) = &fast
+                {
+                    let _ = rustix::thread::sched_setaffinity(None, fast);
+                }
+                parsed = parsed.wrapping_add(1);
+                sink.parse(&buf);
+                sink.queued.fetch_sub(1, Ordering::AcqRel);
+                sink.wakeup(&notify);
+                let _ = spare.send(buf);
+            }
+            Job::Exited(id) => self::notify(&notify, MuxEvent::Exited(id)),
+        }
+    }
+}
+
+/// On a CPU with fast and slow cores (Intel hybrid, big.LITTLE), the fast
+/// ones this process may run on; `None` when all are alike. Cores within
+/// 15% of the fastest count as fast (favored cores boost a little higher).
+fn fast_cpus() -> Option<rustix::thread::CpuSet> {
+    use rustix::thread::CpuSet;
+    let allowed = rustix::thread::sched_getaffinity(None).ok()?;
+    let count = allowed.count() as usize;
+    let mut freqs = Vec::new();
+    let mut cpu = 0;
+    while freqs.len() < count && cpu < CpuSet::MAX_CPU {
+        if allowed.is_set(cpu) {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            let khz: u64 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+            freqs.push((cpu, khz));
+        }
+        cpu += 1;
+    }
+    let max = freqs.iter().map(|&(_, f)| f).max()?;
+    let min = freqs.iter().map(|&(_, f)| f).min()?;
+    if min * 100 >= max * 85 {
+        return None;
+    }
+    let mut fast = CpuSet::new();
+    for &(cpu, f) in &freqs {
+        if f * 100 >= max * 85 {
+            fast.set(cpu);
+        }
+    }
+    Some(fast)
+}
+
+struct IoThread {
     epoll: OwnedFd,
     wake: Arc<OwnedFd>,
     commands: Arc<Mutex<Vec<Command>>>,
     panes: HashMap<PaneId, IoPane>,
-    notify: N,
+    notify: Notify,
     spin_until: Option<std::time::Instant>,
+    jobs: Option<SyncSender<Job>>,
+    /// Parsed buffers coming back for reuse.
+    spare: Receiver<Vec<u8>>,
+    parser: Option<JoinHandle<()>>,
 }
 
-impl<N: Fn(MuxEvent)> IoThread<N> {
+impl Drop for IoThread {
+    fn drop(&mut self) {
+        // Let the parser finish what it has, then stop.
+        self.jobs = None;
+        if let Some(t) = self.parser.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl IoThread {
     fn run(mut self) {
         let mut events = Vec::with_capacity(64);
         let mut buf = vec![0u8; READ_BUFFER];
@@ -568,8 +703,12 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
                             id,
                             IoPane {
                                 reader,
-                                responder,
-                                shared,
+                                sink: Arc::new(Sink {
+                                    id,
+                                    responder,
+                                    shared,
+                                    queued: AtomicUsize::new(0),
+                                }),
                             },
                         );
                     }
@@ -586,12 +725,13 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
         true
     }
 
-    fn read_pane(&mut self, id: PaneId, buf: &mut [u8]) {
+    fn read_pane(&mut self, id: PaneId, buf: &mut Vec<u8>) {
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };
         let mut total = 0;
         let mut exited = false;
+        let mut handed_off = false;
         while total < READ_BUDGET && !exited {
             // A PTY read returns at most a few KiB (often ~1 KiB under a
             // flood), so gather reads until the PTY is drained or the buffer
@@ -621,16 +761,29 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
             }
             if len > 0 {
                 total += len;
-                let responses = {
-                    let mut term = pane.shared.term.lock().unwrap();
-                    term.advance(&buf[..len]);
-                    if let Some(tap) = &pane.shared.tap {
-                        tap(id, Tapped::Output(&buf[..len]));
+                let sink = &pane.sink;
+                // Output that drained the PTY (a prompt, an echo) is parsed
+                // right here, without a thread hop. A flood goes to the
+                // parser thread so the next reads overlap with parsing; once
+                // any of it is queued, the rest must queue behind it.
+                let flood = !drained || sink.queued.load(Ordering::Acquire) > 0;
+                match &self.jobs {
+                    Some(jobs) if flood => {
+                        let next = self
+                            .spare
+                            .try_recv()
+                            .unwrap_or_else(|_| vec![0u8; READ_BUFFER]);
+                        let mut full = mem::replace(buf, next);
+                        full.truncate(len);
+                        sink.queued.fetch_add(1, Ordering::AcqRel);
+                        // Blocks while the parser is PARSE_QUEUE buffers behind.
+                        if jobs.send(Job::Parse(sink.clone(), full)).is_err() {
+                            sink.queued.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        buf.resize(READ_BUFFER, 0);
+                        handed_off = true;
                     }
-                    term.take_responses()
-                };
-                if !responses.is_empty() {
-                    let _ = odango_pty::write_all(&pane.responder, &responses);
+                    _ => sink.parse(&buf[..len]),
                 }
             }
             if drained {
@@ -640,13 +793,20 @@ impl<N: Fn(MuxEvent)> IoThread<N> {
         if total > 0 {
             self.spin_until = None;
         }
-        if total > 0 && !pane.shared.wakeup_pending.swap(true, Ordering::AcqRel) {
-            (self.notify)(MuxEvent::Wakeup(id));
+        // Handed-off output wakes the UI once it is parsed.
+        let queued = pane.sink.queued.load(Ordering::Acquire) > 0;
+        if total > 0 && !handed_off && !queued {
+            pane.sink.wakeup(&self.notify);
         }
         if exited {
             let p = self.panes.remove(&id).unwrap();
             let _ = epoll::delete(&self.epoll, p.reader.as_fd());
-            (self.notify)(MuxEvent::Exited(id));
+            match &self.jobs {
+                Some(jobs) if queued || handed_off => {
+                    let _ = jobs.send(Job::Exited(id));
+                }
+                _ => notify(&self.notify, MuxEvent::Exited(id)),
+            }
         }
     }
 }
@@ -699,6 +859,44 @@ mod tests {
                 .collect();
             assert!(text.contains(&format!("pane-{i}")), "pane {i}: {text}");
         }
+    }
+
+    /// A flood goes through the parser thread: everything is parsed, in
+    /// order, before the pane is reported gone.
+    #[test]
+    fn flood_is_parsed_before_exit() {
+        let (tx, rx) = mpsc::channel();
+        let mut mux = Mux::new(move |ev| {
+            let _ = tx.send(ev);
+        })
+        .unwrap();
+        let id = mux
+            .spawn_command("seq 1 300000; echo flood-done", size(), None, &[])
+            .unwrap();
+        loop {
+            if let MuxEvent::Exited(gone) =
+                rx.recv_timeout(Duration::from_secs(20)).expect("timed out")
+            {
+                assert_eq!(gone, id);
+                break;
+            }
+        }
+        let term = mux.pane(id).unwrap().lock_term();
+        let text: String = (0..term.rows())
+            .flat_map(|y| term.visible_row(y).cells.iter().map(|c| c.ch).chain(['\n']))
+            .collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let n = lines.len();
+        assert!(n >= 3, "{text}");
+        assert_eq!(
+            &lines[n - 3..],
+            ["299999", "300000", "flood-done"],
+            "{text}"
+        );
     }
 
     #[test]

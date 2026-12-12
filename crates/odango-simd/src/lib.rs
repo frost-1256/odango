@@ -73,6 +73,11 @@ pub struct Kernels {
     /// Length of the leading run of non-control bytes (not `0x00..=0x1f`, not `0x7f`).
     /// Bytes `>= 0x80` (UTF-8) are included.
     pub text_run: fn(&[u8]) -> usize,
+    /// `dst[i] = template` with `src[i]` ORed into its first byte, for
+    /// `i < src.len()` (terminal cells from ASCII). `dst` must be as long.
+    pub expand_ascii16: fn(&mut [[u8; 16]], &[u8], [u8; 16]),
+    /// Every element of `dst` set to `pattern` (clearing cells).
+    pub fill16: fn(&mut [[u8; 16]], [u8; 16]),
 }
 
 impl Kernels {
@@ -85,23 +90,31 @@ impl Kernels {
                 level,
                 printable_ascii_run: scalar::printable_ascii_run,
                 text_run: scalar::text_run,
+                expand_ascii16: scalar::expand_ascii16,
+                fill16: scalar::fill16,
             },
             Level::Portable => Kernels {
                 level,
                 printable_ascii_run: portable::printable_ascii_run,
                 text_run: portable::text_run,
+                expand_ascii16: scalar::expand_ascii16,
+                fill16: scalar::fill16,
             },
             #[cfg(target_arch = "x86_64")]
             Level::Sse2 => Kernels {
                 level,
                 printable_ascii_run: x86::sse2_printable_ascii_run,
                 text_run: x86::sse2_text_run,
+                expand_ascii16: x86::sse2_expand_ascii16,
+                fill16: x86::sse2_fill16,
             },
             #[cfg(target_arch = "x86_64")]
             Level::Avx2 => Kernels {
                 level,
                 printable_ascii_run: x86::avx2_printable_ascii_run,
                 text_run: x86::avx2_text_run,
+                expand_ascii16: x86::avx2_expand_ascii16,
+                fill16: x86::avx2_fill16,
             },
             #[cfg(not(target_arch = "x86_64"))]
             _ => return None,
@@ -143,9 +156,44 @@ pub fn text_run(bytes: &[u8]) -> usize {
     (kernels().text_run)(bytes)
 }
 
+#[inline]
+pub fn expand_ascii16(dst: &mut [[u8; 16]], src: &[u8], template: [u8; 16]) {
+    (kernels().expand_ascii16)(dst, src, template)
+}
+
+#[inline]
+pub fn fill16(dst: &mut [[u8; 16]], pattern: [u8; 16]) {
+    (kernels().fill16)(dst, pattern)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_kernels_match_scalar() {
+        let mut rng = Rng(0x0dda_1600_aaaa_5555);
+        for len in 0..140 {
+            let src: Vec<u8> = (0..len).map(|_| (rng.next() % 0x5f) as u8 + 0x20).collect();
+            let mut template = [0u8; 16];
+            for b in &mut template[1..] {
+                *b = rng.next() as u8;
+            }
+            let mut want = vec![[7u8; 16]; len + 3];
+            scalar::expand_ascii16(&mut want[1..len + 1], &src, template);
+            let mut want_fill = vec![[7u8; 16]; len + 3];
+            scalar::fill16(&mut want_fill[1..len + 1], template);
+            for level in Level::supported() {
+                let k = Kernels::for_level(level).unwrap();
+                let mut got = vec![[7u8; 16]; len + 3];
+                (k.expand_ascii16)(&mut got[1..len + 1], &src, template);
+                assert_eq!(got, want, "{level:?} expand {len}");
+                let mut got = vec![[7u8; 16]; len + 3];
+                (k.fill16)(&mut got[1..len + 1], template);
+                assert_eq!(got, want_fill, "{level:?} fill {len}");
+            }
+        }
+    }
 
     /// Small deterministic PRNG (no dependencies).
     struct Rng(u64);

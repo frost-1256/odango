@@ -835,14 +835,46 @@ fn xterm_colors() -> [[u8; 3]; COLOR_COUNT] {
     c
 }
 
-/// `c.width()`, with the blocks most CJK text is made of answered without
-/// the table lookup: kana, CJK ideographs and Hangul syllables are all
-/// wide (`tests::cjk_widths_match_unicode_width` checks every one).
-#[inline]
+/// `c.width()`, with the blocks most text is made of answered without the
+/// table lookup: Latin-1 and Latin Extended, CJK punctuation, kana, CJK
+/// ideographs and Hangul syllables (`tests::char_width_matches_unicode_width`
+/// checks every character).
+#[inline(always)]
 fn char_width(c: char) -> Option<usize> {
     match c as u32 {
         0x3041..=0x3096 | 0x30a1..=0x30fa | 0x4e00..=0x9fff | 0xac00..=0xd7a3 => Some(2),
-        _ => c.width(),
+        0x3000..=0x3029 | 0x3030..=0x303e => Some(2),
+        0xa0..=0xac | 0xae..=0x2ff => Some(1),
+        _ => char_width_table(c),
+    }
+}
+
+#[inline(never)]
+fn char_width_table(c: char) -> Option<usize> {
+    c.width()
+}
+
+/// The width of a character [`State::put_text`] may write straight into the
+/// row: one or two cells, and nothing that could join the previous grapheme
+/// (combining marks, skin tones, flags) or needs special handling.
+#[inline(always)]
+fn simple_width(c: char) -> Option<usize> {
+    // The common blocks first (as in `char_width`; none of the exceptions
+    // below are in them).
+    match c as u32 {
+        0x3041..=0x3096 | 0x30a1..=0x30fa | 0x4e00..=0x9fff | 0xac00..=0xd7a3 => Some(2),
+        _ => simple_width_other(c),
+    }
+}
+
+#[inline(never)]
+fn simple_width_other(c: char) -> Option<usize> {
+    if c == PLACEHOLDER_CHAR || is_emoji_modifier(c) || is_regional_indicator(c) {
+        return None;
+    }
+    match char_width(c) {
+        Some(w @ 1..=2) => Some(w),
+        _ => None,
     }
 }
 
@@ -1193,6 +1225,103 @@ impl State {
         }
     }
 
+    /// A run of non-ASCII characters. Plain one- and two-cell characters are
+    /// written straight into the row; anything that might join a grapheme,
+    /// wrap a wide character or needs a mode goes through [`State::put_char`].
+    fn put_text(&mut self, s: &[char]) {
+        if !self.modes.autowrap || self.modes.insert {
+            for &c in s {
+                self.put_char(c);
+            }
+            return;
+        }
+        let pen = self.cursor.pen;
+        let style = pen.flags.intersection(Flags::STYLE_MASK);
+        let template = |flags: Flags| {
+            CellTemplate::new(Cell {
+                ch: '\0',
+                fg: pen.fg,
+                bg: pen.bg,
+                flags,
+                ul: pen.ul,
+            })
+        };
+        let narrow = template(style);
+        let mut wide_flags = style;
+        wide_flags.insert(Flags::WIDE);
+        let wide = template(wide_flags);
+        let mut spacer_flags = style;
+        spacer_flags.insert(Flags::WIDE_SPACER);
+        let spacer = template(spacer_flags);
+        let cols = self.cols;
+        let mut i = 0;
+        while i < s.len() {
+            let c = s[i];
+            let width = match simple_width(c) {
+                Some(w) if self.zwj_at.is_none() => w,
+                _ => {
+                    self.put_char(c);
+                    i += 1;
+                    continue;
+                }
+            };
+            if self.cursor.wrap_pending {
+                self.row_mut(self.cursor.y).wrapped = true;
+                self.cursor.x = 0;
+                self.linefeed();
+            }
+            if width == 2 && self.cursor.x + 1 >= cols {
+                self.put_char(c);
+                i += 1;
+                continue;
+            }
+            // Fill the rest of this row without leaving it.
+            let y = self.cursor.y;
+            let row = &mut self.grid.rows[y];
+            let cells = &mut row.cells[..cols];
+            let mut x = self.cursor.x;
+            let mut width = width;
+            let mut last;
+            loop {
+                let c = s[i];
+                // Overwriting half of a wide character clears the other half.
+                let old = cells[x].flags;
+                if old.0 & (Flags::WIDE.0 | Flags::WIDE_SPACER.0) != 0 {
+                    if old.contains(Flags::WIDE_SPACER) && x > 0 {
+                        cells[x - 1] = Cell::blank(&pen);
+                    }
+                    if old.contains(Flags::WIDE) && x + 1 < cols {
+                        cells[x + 1] = Cell::blank(&pen);
+                    }
+                }
+                if width == 1 {
+                    narrow.write(&mut cells[x], c);
+                } else {
+                    wide.write(&mut cells[x], c);
+                    spacer.write(&mut cells[x + 1], ' ');
+                }
+                last = x;
+                x += width;
+                i += 1;
+                if x >= cols || i == s.len() {
+                    break;
+                }
+                match simple_width(s[i]) {
+                    Some(w) if x + w <= cols => width = w,
+                    _ => break,
+                }
+            }
+            // As `put_char` would: two past the last character written.
+            row.touch(last + 2);
+            if x >= cols {
+                self.cursor.x = cols - 1;
+                self.cursor.wrap_pending = true;
+            } else {
+                self.cursor.x = x;
+            }
+        }
+    }
+
     /// Bulk write of printable ASCII (the hot path): fills whole row segments at once.
     fn put_ascii(&mut self, mut s: &[u8]) {
         if !self.modes.autowrap
@@ -1232,9 +1361,7 @@ impl State {
                 cells[end] = Cell::blank(&pen);
             }
 
-            for (cell, &b) in cells[x..end].iter_mut().zip(&s[..n]) {
-                *cell = template.with_ascii(b);
-            }
+            template.write_ascii(&mut cells[x..end], &s[..n]);
             self.grid.rows[y].touch(end + 1);
 
             if end >= cols {
@@ -1807,6 +1934,11 @@ impl Handler for State {
 
     fn print_ascii(&mut self, s: &[u8]) {
         self.put_ascii(s);
+        self.dirty = true;
+    }
+
+    fn print_chars(&mut self, s: &[char]) {
+        self.put_text(s);
         self.dirty = true;
     }
 
@@ -2476,17 +2608,19 @@ mod tests {
     }
 
     #[test]
-    fn cjk_widths_match_unicode_width() {
-        for r in [
-            0x3041..=0x3096u32,
-            0x30a1..=0x30fa,
-            0x4e00..=0x9fff,
-            0xac00..=0xd7a3,
-        ] {
-            for u in r {
-                let c = char::from_u32(u).unwrap();
-                assert_eq!(char_width(c), c.width(), "U+{u:04X}");
-            }
+    fn simple_width_matches_its_definition() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let plain =
+                !(c == PLACEHOLDER_CHAR || is_emoji_modifier(c) || is_regional_indicator(c));
+            let want = c.width().filter(|w| plain && (1..=2).contains(w));
+            assert_eq!(simple_width(c), want, "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
+    fn char_width_matches_unicode_width() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            assert_eq!(char_width(c), c.width(), "U+{:04X}", c as u32);
         }
     }
 

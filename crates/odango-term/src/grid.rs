@@ -5,10 +5,30 @@ use crate::cell::Cell;
 
 static VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// A number no row had before (see [`Row::version`]).
+/// Versions a thread takes from [`VERSION`] at a time.
+const VERSION_BLOCK: u64 = 1 << 16;
+
+thread_local! {
+    /// The next version this thread hands out, and the end of its block.
+    static VERSIONS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A number no row had before (see [`Row::version`]). Versions are only
+/// compared for equality, so each thread hands out its own block of them:
+/// an atomic add on every row touched showed up when scrolling.
 #[inline]
 pub(crate) fn next_version() -> u64 {
-    VERSION.fetch_add(1, Ordering::Relaxed)
+    VERSIONS.with(|v| {
+        let (next, end) = v.get();
+        if next < end {
+            v.set((next + 1, end));
+            next
+        } else {
+            let start = VERSION.fetch_add(VERSION_BLOCK, Ordering::Relaxed);
+            v.set((start + 1, start + VERSION_BLOCK));
+            start
+        }
+    })
 }
 
 /// One line of cells.
@@ -115,12 +135,36 @@ impl Row {
     }
 }
 
+/// Which scrollback rows (from the oldest) to prefetch on each scroll.
+const PREFETCH_ROWS: std::ops::Range<usize> = 2..4;
+
+/// Ask for `cells` to be brought into the cache for writing.
+#[inline]
+fn prefetch_cells(cells: &[Cell]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let p = cells.as_ptr().cast::<i8>();
+        let bytes = std::mem::size_of_val(cells);
+        let mut off = 0;
+        while off < bytes {
+            // SAFETY: a prefetch is only a hint; the address is in `cells`.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_ET0 }>(p.add(off))
+            };
+            off += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cells;
+}
+
 /// `cells.fill(blank)` as a loop of `u128` stores: `slice::fill` copies the
 /// cell field by field. Clearing rows is most of scrolling.
 #[inline]
 pub(crate) fn fill(cells: &mut [Cell], blank: Cell) {
-    // SAFETY: `cells` is valid for `len` writes.
-    unsafe { fill_raw(cells.as_mut_ptr(), cells.len(), blank) }
+    // Built from the fields: reading the cell would read padding.
+    let bits = crate::cell::cell_bits(&blank).to_le_bytes();
+    odango_simd::fill16(crate::cell::as_bytes16(cells), bits);
 }
 
 /// Write `blank` into `len` cells at `p` as 16-byte stores (the compiler
@@ -283,6 +327,14 @@ impl Grid {
             None
         };
         self.scrollback.push_back(row);
+        // The rows evicted next were written a whole scrollback ago and are
+        // out of the caches by now; start fetching them while this line is
+        // written (clearing them is otherwise a cache miss per 64 bytes).
+        for ahead in PREFETCH_ROWS {
+            if let Some(next) = self.scrollback.get(ahead) {
+                prefetch_cells(&next.cells[..next.occ]);
+            }
+        }
         evicted
     }
 
@@ -290,8 +342,14 @@ impl Grid {
     /// Lines leaving the top of the screen go to scrollback when `save` is set.
     pub fn scroll_up(&mut self, top: usize, bottom: usize, n: usize, blank: Cell, save: bool) {
         let n = n.min(bottom + 1 - top);
+        // The whole screen (plain output scrolling): the ends of the deque.
+        let whole = top == 0 && bottom + 1 == self.rows.len();
         for _ in 0..n {
-            let row = self.rows.remove(top).unwrap();
+            let row = match whole {
+                true => self.rows.pop_front(),
+                false => self.rows.remove(top),
+            }
+            .unwrap();
             let recycled = if save {
                 self.push_scrollback_recycle(row)
             } else {
@@ -305,7 +363,10 @@ impl Grid {
                 }
                 None => Row::new(self.cols, blank),
             };
-            self.rows.insert(bottom, row);
+            match whole {
+                true => self.rows.push_back(row),
+                false => self.rows.insert(bottom, row),
+            }
         }
     }
 

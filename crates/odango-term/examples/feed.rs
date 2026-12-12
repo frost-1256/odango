@@ -64,12 +64,38 @@ fn corpus(name: &str) -> Vec<u8> {
 }
 fn main() {
     let name = std::env::args().nth(1).unwrap();
-    let data = corpus(&name);
+    // A file instead of a generated corpus (e.g. what a `cat` benchmark used).
+    let data = match std::fs::read(&name) {
+        Ok(data) => data,
+        Err(_) => corpus(&name),
+    };
     if std::env::var_os("GEN_ONLY").is_some() {
         std::hint::black_box(&data);
         return;
     }
     let mut t = Term::new(COLS, ROWS);
-    t.advance(&data);
+    if let Some(n) = std::env::var("SCROLLBACK")
+        .ok()
+        .and_then(|n| n.parse().ok())
+    {
+        t.set_scrollback_limit(n);
+    }
+    let start = std::time::Instant::now();
+    // Like the PTY reader: in chunks (`CHUNK` bytes, default all at once).
+    let chunk = std::env::var("CHUNK")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(data.len());
+    for part in data.chunks(chunk.max(1)) {
+        t.advance(part);
+    }
     std::hint::black_box(&t);
+    if std::env::var_os("TIME").is_some() {
+        let s = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{name}: {:.0} ms, {:.0} MB/s",
+            s * 1e3,
+            data.len() as f64 / s / 1e6
+        );
+    }
 }

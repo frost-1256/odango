@@ -110,6 +110,13 @@ pub trait Handler {
             self.print(b as char);
         }
     }
+    /// A run of decoded non-ASCII characters. C1 controls are not filtered
+    /// out: the handler skips what it cannot print, as with [`Handler::print`].
+    fn print_chars(&mut self, s: &[char]) {
+        for &c in s {
+            self.print(c);
+        }
+    }
     fn execute(&mut self, byte: u8);
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char);
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8);
@@ -386,19 +393,48 @@ impl Parser {
         // decides how much to replace.
         let mut j = 0;
         while j < chunk.len() {
-            let n = printable_ascii_run(&chunk[j..]);
-            if n > 0 {
+            if chunk[j] < 0x80 {
+                let n = printable_ascii_run(&chunk[j..]);
+                if n == 0 {
+                    break;
+                }
                 h.print_ascii(&chunk[j..j + n]);
                 j += n;
                 continue;
             }
-            match decode_utf8(&chunk[j..]) {
-                Some((c, len)) => {
-                    h.print(c);
-                    j += len;
+            // A run of non-ASCII characters, decoded once and handed over in
+            // one call.
+            let mut buf = ['\0'; 128];
+            let mut n = 0;
+            while n < buf.len() && j < chunk.len() && chunk[j] >= 0x80 {
+                // Three-byte sequences (most of CJK) without the general checks.
+                if let [b0 @ 0xe1..=0xef, b1, b2, ..] = chunk[j..]
+                    && b0 != 0xed
+                    && b1 & 0xc0 == 0x80
+                    && b2 & 0xc0 == 0x80
+                {
+                    let u =
+                        ((b0 & 0x0f) as u32) << 12 | ((b1 & 0x3f) as u32) << 6 | (b2 & 0x3f) as u32;
+                    // SAFETY: E1-EC and EE-EF with two continuation bytes
+                    // are always valid and never surrogates.
+                    buf[n] = unsafe { char::from_u32_unchecked(u) };
+                    n += 1;
+                    j += 3;
+                    continue;
                 }
-                None => break,
+                match decode_utf8(&chunk[j..]) {
+                    Some((c, len)) => {
+                        buf[n] = c;
+                        n += 1;
+                        j += len;
+                    }
+                    None => break,
+                }
             }
+            if n == 0 {
+                break;
+            }
+            h.print_chars(&buf[..n]);
         }
         if j < chunk.len() {
             self.print_utf8_checked(h, &chunk[j..], at_end);

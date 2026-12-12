@@ -160,6 +160,7 @@ pub(crate) fn cell_bits(c: &Cell) -> u128 {
 /// # Safety
 /// `bits` must come from [`cell_bits`], with at most an ASCII character
 /// ORed into an empty `ch`.
+#[cfg(test)]
 #[inline]
 pub(crate) unsafe fn from_bits(bits: u128) -> Cell {
     // SAFETY: per the caller, a valid `Cell`'s bytes (see `cell_bits`).
@@ -179,12 +180,47 @@ impl CellTemplate {
         Self(cell_bits(&cell))
     }
 
+    /// Write the template with `c` as the character into `cell`: one OR
+    /// and one 16-byte store, where assigning a `Cell` stores field by field.
+    #[inline(always)]
+    pub(crate) fn write(self, cell: &mut Cell, c: char) {
+        // SAFETY: `ch` is the low 32 bits and empty in the template, so this
+        // is `cell_bits` of the template with `ch = c`: a valid `Cell`.
+        unsafe {
+            (cell as *mut Cell)
+                .cast::<u128>()
+                .write_unaligned(self.0 | c as u128)
+        };
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn with_ascii(self, b: u8) -> Cell {
         debug_assert!(b.is_ascii());
         // SAFETY: bits from `cell_bits` with `ch` going from '\0' to an
         // ASCII character.
         unsafe { from_bits(self.0 | b as u128) }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Cell>() == 16);
+
+/// Cells as 16-byte blocks, for the SIMD kernels to write. Only whole valid
+/// cells (bits from [`cell_bits`], with at most an ASCII character ORed into
+/// an empty `ch`) may be written through it.
+#[inline]
+pub(crate) fn as_bytes16(cells: &mut [Cell]) -> &mut [[u8; 16]] {
+    // SAFETY: same size, `[u8; 16]` has no alignment requirement, and the
+    // borrow is exclusive. Padding is only ever written, never read.
+    unsafe { std::slice::from_raw_parts_mut(cells.as_mut_ptr().cast(), cells.len()) }
+}
+
+impl CellTemplate {
+    /// `dst[i] = self.with_ascii(src[i])` for every `i` (same lengths).
+    #[inline]
+    pub(crate) fn write_ascii(self, dst: &mut [Cell], src: &[u8]) {
+        debug_assert!(src.is_ascii());
+        odango_simd::expand_ascii16(as_bytes16(dst), src, self.0.to_le_bytes());
     }
 }
 
