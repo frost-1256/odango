@@ -31,6 +31,7 @@ programs.odango = {
   enable = true;
   settings.keybindings = "tmux";
   settings.enable_modules = true;   # モジュールは既定でオフ。初回はウィンドウで許可を聞かれる
+  prewarm.atLogin = true;           # ログイン直後の 1 枚目から数 ms で開く (待機プロセスをセッションと一緒に起動)
   modules.git.source = "${config.programs.odango.package}/share/odango/modules/git";
 };
 ```
@@ -45,7 +46,9 @@ programs.odango = {
 
 ウィンドウを開くと、次のウィンドウ用の odango が裏で待機します (GPU ドライバとシェルまで用意済み)。
 次の `odango` は数 ms でウィンドウとプロンプトが出ます。待機中のプロセスが 1 つ増えるので、
-不要なら設定で `prewarm = false`。詳細は `docs/DESIGN.md` §8.24。
+不要なら設定で `prewarm = false`。ログイン直後の 1 枚目から速くするには、niri なら
+`spawn-at-startup "odango" "--standby"`、home-manager なら `programs.odango.prewarm.atLogin = true`。
+詳細は `docs/DESIGN.md` §8.24。
 
 ## TERM
 

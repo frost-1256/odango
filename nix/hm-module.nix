@@ -8,6 +8,7 @@
 #       keys."ctrl+b g" = "git.lazygit";
 #       enable_modules = true;          # modules are off unless this is set
 #     };
+#     prewarm.atLogin = true;           # a window ready from login (§8.24)
 #     modules.git = {                   # modules/git (docs/DESIGN.md §8.11)
 #       source = "${config.programs.odango.package}/share/odango/modules/git";
 #       run = "${pkgs.python3}/bin/python3 main.py";
@@ -179,6 +180,26 @@ in
       default = { };
       description = "Modules, installed as ~/.config/odango/modules/<name>.";
     };
+
+    prewarm = {
+      atLogin = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Start a prewarmed odango (`odango --standby`) with the graphical
+          session, so even the first window of a login opens in a few
+          milliseconds. Later ones are prepared by the windows themselves
+          (setting `prewarm`, on by default). Runs as a systemd user service
+          that hands the process to a transient unit with `KillMode=process`:
+          restarting or stopping the service never closes windows.
+        '';
+      };
+      target = mkOption {
+        type = types.str;
+        default = "graphical-session.target";
+        description = "The systemd user target to start with (needs WAYLAND_DISPLAY / DISPLAY in the user manager's environment).";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -194,9 +215,43 @@ in
           message = "programs.odango.modules.${name}.files.${file}: set one of text and source";
         }) m.files
       ) cfg.modules
-    );
+    )
+    ++ [
+      {
+        assertion = !cfg.prewarm.atLogin || cfg.package != null;
+        message = "programs.odango.prewarm.atLogin needs programs.odango.package";
+      }
+      {
+        assertion = !cfg.prewarm.atLogin || (cfg.settings.prewarm or true);
+        message = "programs.odango.prewarm.atLogin is set but settings.prewarm is false";
+      }
+    ];
 
     home.packages = lib.optional (cfg.package != null) cfg.package;
+
+    systemd.user.services.odango-prewarm = lib.mkIf (cfg.prewarm.atLogin && cfg.package != null) {
+      Unit = {
+        Description = "odango: a window ready to open (odango --standby)";
+        PartOf = [ cfg.prewarm.target ];
+        After = [ cfg.prewarm.target ];
+        # The standby becomes a window when used: never restart it on switch.
+        X-RestartIfChanged = false;
+      };
+      Service = {
+        Type = "oneshot";
+        # Its own transient unit, so windows grown from it outlive this one.
+        ExecStart = lib.escapeShellArgs [
+          "${pkgs.systemd}/bin/systemd-run"
+          "--user"
+          "--collect"
+          "--quiet"
+          "--property=KillMode=process"
+          "${cfg.package}/bin/odango"
+          "--standby"
+        ];
+      };
+      Install.WantedBy = [ cfg.prewarm.target ];
+    };
 
     xdg.configFile = lib.mkMerge [
       (lib.mkIf (cfg.settings != { }) {

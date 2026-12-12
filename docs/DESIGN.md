@@ -1548,6 +1548,11 @@ Mesa の初期化 (約 18 ms)。zsh の設定 (fast-syntax-highlighting、fzf、
 - 設定ファイルが standby の起動後に変わっていたら断り、起動側は普通に起動する。別のバイナリ (再ビルド・
   更新) は別のソケットを使い、新しい standby が同じ表示先の古い standby に終了を頼む
 - `XDG_ACTIVATION_TOKEN` は起動側のものをウィンドウに渡す (`with_activation_token`)
+- ログイン直後の 1 枚目から速くするには、セッションと一緒に `odango --standby` を起動する。niri なら
+  `spawn-at-startup "odango" "--standby"`、home-manager なら `programs.odango.prewarm.atLogin = true`
+  (systemd のユーザーサービス。`graphical-session.target` と一緒に `systemd-run` で別の一時ユニットに
+  `KillMode=process` で起動するので、サービスの再起動や停止でウィンドウが閉じることはない。
+  `X-RestartIfChanged = false`)。待機中のものがあれば `--standby` は何もせずに終わる
 - `prewarm = false` で無効。`ODANGO_NO_PREWARM=1` でその起動だけ使わない。`-s`、`--dropdown` などの
   引数付きの起動は使わない
 - 注意: 先に起動したシェルは standby が待っていた間そのままなので、プロンプトの内容 (時刻や git の状態) と、

@@ -186,6 +186,7 @@
                     type = lib.types.attrsOf (lib.types.submodule { options.source = lib.mkOption { type = lib.types.path; }; });
                     default = { };
                   };
+                  options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.unspecified; default = { }; };
                   config._module.args.pkgs = pkgs;
                   config.programs.odango = {
                     enable = true;
@@ -209,9 +210,32 @@
             };
             files = eval.config.xdg.configFile;
             failed = builtins.filter (a: !a.assertion) eval.config.assertions;
+            # prewarm.atLogin: a user service that starts `odango --standby`
+            prewarm = lib.evalModules {
+              modules = [
+                self.homeModules.default
+                {
+                  options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
+                  options.assertions = lib.mkOption { type = lib.types.listOf lib.types.unspecified; default = [ ]; };
+                  options.xdg.configFile = lib.mkOption { type = lib.types.attrsOf lib.types.unspecified; default = { }; };
+                  options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.unspecified; default = { }; };
+                  config._module.args.pkgs = pkgs;
+                  config.programs.odango = {
+                    enable = true;
+                    package = pkgs.writeShellScriptBin "odango" "";
+                    prewarm.atLogin = true;
+                  };
+                }
+              ];
+            };
+            service = prewarm.config.systemd.user.services.odango-prewarm;
           in
           assert failed == [ ];
           assert !(files ? "odango/modules/off");
+          assert builtins.filter (a: !a.assertion) prewarm.config.assertions == [ ];
+          assert lib.hasSuffix "/bin/odango --standby" service.Service.ExecStart;
+          assert lib.hasInfix "KillMode=process" service.Service.ExecStart;
+          assert service.Install.WantedBy == [ "graphical-session.target" ];
           pkgs.runCommand "check-hm-module" { } ''
             grep -qx 'keybindings = "tmux"' ${files."odango/config.toml".source}
             git=${files."odango/modules/git".source}
