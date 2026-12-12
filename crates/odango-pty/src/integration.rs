@@ -42,7 +42,7 @@ pub fn enable() -> io::Result<()> {
     enable_in(&cache_dir()?)
 }
 
-fn cache_dir() -> io::Result<PathBuf> {
+pub(crate) fn cache_dir() -> io::Result<PathBuf> {
     Ok(
         match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),

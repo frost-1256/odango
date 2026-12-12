@@ -23,3 +23,8 @@ _odango_preexec() {
 builtin autoload -Uz add-zsh-hook
 add-zsh-hook precmd _odango_precmd
 add-zsh-hook preexec _odango_preexec
+
+# Remote hosts do not have odango's terminfo entry: ssh gets the common one.
+if [[ $TERM == xterm-odango ]] && ! (( ${+functions[ssh]} )); then
+  ssh() { TERM=xterm-256color command ssh "$@"; }
+fi

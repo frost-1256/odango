@@ -62,6 +62,9 @@
 | | Synchronized output (mode 2026)、bracketed paste | M2 |
 | | ハイパーリンク (OSC 8)、通知 (OSC 9 / 777)、クリップボード (OSC 52) | M4 |
 | | Kitty graphics protocol、Sixel | M7 |
+| | Kitty のアニメーション (`a=f` / `a=a` / `a=c`)、iTerm2 の画像 (OSC 1337、PNG / JPEG / GIF) | 8.22 |
+| | 色テーマの通知 (mode 2031、`CSI ? 996 n`)、ピクセル単位のマウス報告 (mode 1016)、ポインタの形 (OSC 22) | 8.22 |
+| | 専用の terminfo (`xterm-odango`) | 8.22 |
 | **シェル統合** | プロンプトの位置の検出 (OSC 133): プロンプト間ジャンプ、コマンド出力の選択 | M4 |
 | | 終了コードの表示、長いコマンドの終了通知 | M4 |
 | **操作** | スクロールバック検索 (インクリメンタル、正規表現) | M4 |
@@ -71,6 +74,7 @@
 | | キーバインドのプリセット (`keybindings = "tmux"` など。tmux 風のプレフィックスキーも) | M7 |
 | | モジュール (別プロセスでアクション・イベント・タブバー表示・ポップアップを足す) | M7 |
 | | ドロップダウン表示 (Quake 風)、ウィンドウ単位のテーマ切り替え | M7 |
+| | ファイルのドラッグ & ドロップ (パスをシェル用に引用して貼り付け、X11 / Wayland) | 8.22 |
 | **設定** | TOML、ホットリロード、同梱テーマ多数、light / dark の自動切り替え | M2 |
 | | 外部制御 API (`odango cli`: ペイン一覧、テキスト送信、分割など) | M6 |
 | | TUI の設定画面 (`odango settings`、コメントを保ったまま保存) | M7 |
@@ -1436,6 +1440,72 @@ yazi の画像プレビューや glry が古い画像の上に残る問題 (Issu
 出ること、glry のグリッドで画像が出ないことを再現し、修正後のビルドではどちらも出ないことを
 Xvfb のスクリーンショットで確認 (yazi は赤 → 青の切り替えとフォルダ、glry はグリッド・フルスクリーン・
 画像送り・フォルダ移動)。
+
+### 8.22 他のターミナルとの差を埋める (2026-12-12、追加機能)
+
+WezTerm / Ghostty / kitty / foot と比べて足りなかったもののうち、アプリから見える 4 つを足した。
+macOS / Windows、RTL、スクリーンリーダー、スクロールバー、OSC 66 / 99 は今回は対象外。
+
+**terminfo (`xterm-odango`)**
+
+- `crates/odango-pty/terminfo/odango.terminfo` は `xterm-256color` を元に、odango が実際に
+  解釈する拡張を足したもの: `Tc` / `RGB` (True Color)、`Smulx` / `Setulc` (下線の種類と色)、
+  `Sync` (mode 2026)、`Ss` / `Se` (カーソル形状)、`Ms` (OSC 52)、`BD` / `BE` / `PS` / `PE`
+  (bracketed paste)、`fd` / `fe` / `kxIN` / `kxOUT` (フォーカス報告)、`XR` / `xr` (XTVERSION)、
+  `smxx` / `rmxx` (取り消し線)、`Cs` / `Cr` (カーソル色)、`hs` / `tsl` / `fsl` / `dsl` (タイトル)
+- `tic -x` でコンパイルした `terminfo/x/xterm-odango` をバイナリに埋め込み、起動時に
+  `$XDG_CACHE_HOME/odango/terminfo/<内容のハッシュ>/` へ書き出して (一時ファイル → rename)、
+  子プロセスに `TERM=xterm-odango` と `TERMINFO=<そのディレクトリ>` を渡す。書き出せなければ
+  `TERM=xterm-256color` に戻す。Nix のパッケージは `share/terminfo` にも入れる
+- 設定 `term` (既定 `xterm-odango`) で変えられる。それ以外の値ならそのまま `TERM` にし、`TERMINFO`
+  は設定しない
+- SSH 先にはまず entry がないので、シェル統合 (zsh / bash / fish) が `ssh` を
+  `TERM=xterm-256color ssh` に包む。ユーザーが自分で `ssh` 関数を定義していれば触らない
+
+**ファイルのドラッグ & ドロップ**
+
+- X11 は winit の `WindowEvent::DroppedFile`。winit 0.30 は Wayland のドロップを扱わないので、
+  `crates/odango/src/dnd.rs` が winit の Wayland 接続の上に別のイベントキューで `wl_data_device` を
+  作り、ドロップ先になる。`text/uri-list` を優先し、なければテキスト
+- このキューは専用スレッド (`odango-dnd`) で待つ。最初は winit のイベントループが起きたときに
+  処理していたが、ドラッグ中は winit 自身のイベントがなく、`enter` への応答が次の無関係な
+  イベントまで遅れてドロップが成立しなかった
+- `enter` の直前に届いた offer は壊さない (壊すとコンポジタがドラッグを取り消す)。データは
+  パイプから別スレッドで読み、**読み終えてから** `finish` を送る (先に送ると GTK が転送をやめて
+  空になる)
+- パスは `file://` を外してパーセントデコードし、安全でない文字を含むものは `'…'` で囲んで空白
+  区切りで貼り付ける (bracketed paste に従う)。ドロップ後はウィンドウにフォーカスを移す
+
+**色テーマとマウスとポインタ**
+
+- mode 2031 と `CSI ? 996 n` (contour の仕様): 背景色の輝度 (Rec.709) から dark / light を決め、
+  `CSI ? 997 ; 1 n` (dark) / `; 2 n` (light) を返す。mode 2031 が有効なら、テーマの切り替え (light / dark の自動切り替えを含む)
+  で dark / light が変わったときに自分から送る (セッションのサーバ経由でも)。判定には OSC 11 で
+  アプリが変えた背景色も使う
+- mode 1016 (SGR-Pixels): SGR 形式で、セルの代わりにペイン内のピクセル座標 (1 始まり) を報告する
+- OSC 22: アプリがマウスポインタの形を指定する (`text`、`pointer`、`wait` など CSS 名。kitty の
+  `>` (push) / `<` (pop) / `?` (問い合わせ) も)。ポインタがそのペインの上にあるときだけ使う
+
+**画像**
+
+- Kitty のアニメーション: `a=f` (フレームの追加・編集。`c=` 元フレーム、`r=` 編集するフレーム、
+  `z=` 表示時間、`X=1` で合成せず置き換え、`Y=` 背景色)、`a=a` (`s=` 停止 / 読み込み中 / 再生、
+  `v=` ループ回数、`c=` 現在のフレーム、`r=` + `z=` で表示時間の変更)、`a=c` (フレーム間の矩形の
+  合成)。フレームは時刻で選び、`Term::next_image_frame` が次に絵が変わる時刻を返してフロントエンドが
+  その時刻に再描画する。フレームは 2048 枚まで
+- iTerm2 の OSC 1337 (`File=`、`MultipartFile=` + `FilePart=` + `FileEnd`): パーサは OSC 1337 を
+  文字列種別 `]` として DCS と同じくまとめて受け取る。`inline=1` のものだけ表示し、PNG / JPEG
+  (zune-jpeg) / GIF (gif、アニメーション) を中身の先頭で判別する。`width` / `height` は `N` (セル)、
+  `Npx`、`N%`、`auto`、`preserveAspectRatio` に対応。大きさの指定がなければ端末の幅に縮める。
+  配置は Sixel と同じくセルに付け (`Flags::SIXEL`)、上書きすると消える。カーソルは画像の最後の行の
+  次へ (`doNotMoveCursor=1` なら動かさない)
+- スナップショットの形式は変えていない (アニメーションの状態は保存しない。再アタッチ後は 1 枚目)
+
+確認: 単体テスト (190 件) に加え、実際のウィンドウで確認。Xvfb で `TERM` / `TERMINFO` / `infocmp` /
+`tput Sync` / ssh 関数、`printf '\e[?996n'` の応答とテーマ切り替えでの自動通知、mode 1016 のクリック
+座標、OSC 1337 の PNG・JPEG・GIF (動く)、Kitty のアニメーション (2 枚のスクリーンショットで色が変わる)、
+dragon-drop からのドロップ (空白と `'` を含むパス)。Wayland は headless の sway に wlr virtual pointer で
+ドラッグして、2 つのパスが引用付きで貼り付けられることを確認 (この確認で上の 2 つの不具合を見つけた)。
 
 ## 9. 開発ワークフロー
 

@@ -13,6 +13,9 @@ odango-simd = { path = "../odango-simd" }
 # Images (Kitty graphics protocol): PNG and zlib-compressed pixel data.
 png = "0.18.1"
 miniz_oxide = "0.9.1"
+# Images (iTerm2 OSC 1337): JPEG, and GIF (animated: Kitty animation frames).
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std", "x86"] }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 
 vte = { version = "0.15.0", optional = true }
 
@@ -22,6 +25,8 @@ vte-reference = ["dep:vte"]
 
 [dev-dependencies]
 vte = "0.15.0"
+# Encoding test GIFs.
+gif = { version = "0.14.2", default-features = false, features = ["std", "color_quant"] }
 
 [[bench]]
 name = "throughput"

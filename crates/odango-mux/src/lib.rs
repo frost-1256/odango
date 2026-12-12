@@ -21,7 +21,7 @@ use odango_term::Term;
 use rustix::buffer::spare_capacity;
 use rustix::event::{EventfdFlags, epoll};
 
-pub use odango_pty::{Pty, WinSize as PaneSize, integration};
+pub use odango_pty::{Pty, WinSize as PaneSize, integration, terminfo};
 
 pub type PaneId = u32;
 

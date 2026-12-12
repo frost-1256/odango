@@ -360,6 +360,10 @@ pub struct Config {
     pub enable_modules: bool,
     /// Load odango's shell integration (prompt marks) into zsh, bash and fish.
     pub shell_integration: bool,
+    /// `TERM` for shells: `xterm-odango` (odango's own terminfo entry, so
+    /// programs know what it supports) or any other name, e.g.
+    /// `xterm-256color` for software that only knows the common ones.
+    pub term: String,
     /// Notify when a command that ran at least this long finishes while its
     /// pane is not in view (needs shell integration); 0 turns it off.
     pub notify_command_seconds: f32,
@@ -455,6 +459,7 @@ impl Default for Config {
             confirm_close: true,
             enable_modules: false,
             shell_integration: true,
+            term: "xterm-odango".to_owned(),
             notify_command_seconds: 10.0,
             background_opacity: 1.0,
             background_blur: false,
@@ -700,6 +705,12 @@ impl Config {
                 "confirm_close" => set(&mut c.confirm_close, value.as_bool(), key, &mut w),
                 "enable_modules" => set(&mut c.enable_modules, value.as_bool(), key, &mut w),
                 "shell_integration" => set(&mut c.shell_integration, value.as_bool(), key, &mut w),
+                "term" => set(
+                    &mut c.term,
+                    string(value).filter(|t| !t.is_empty() && !t.contains(['/', '\0'])),
+                    key,
+                    &mut w,
+                ),
                 "notify_command_seconds" => set(
                     &mut c.notify_command_seconds,
                     number(value, 0.0..=86400.0),

@@ -438,13 +438,14 @@ pub enum MouseAction {
     Motion,
 }
 
-/// Encode a mouse report. `col` / `row` are 0-based cells.
+/// Encode a mouse report. `col` / `row` are 0-based cells, `pixel` the
+/// 0-based pixel position in the pane (for mode 1016).
 pub fn encode_mouse(
     button: MouseButton,
     action: MouseAction,
     mods: Mods,
-    col: usize,
-    row: usize,
+    (col, row): (usize, usize),
+    pixel: (u32, u32),
     encoding: MouseEncoding,
 ) -> Option<Vec<u8>> {
     let base = match button {
@@ -462,9 +463,13 @@ pub fn encode_mouse(
         code += 32;
     }
     code += 4 * mods.shift as u32 + 8 * mods.alt as u32 + 16 * mods.ctrl as u32;
-    let (x, y) = (col as u32 + 1, row as u32 + 1);
+    let (x, y) = if encoding == MouseEncoding::SgrPixels {
+        (pixel.0 + 1, pixel.1 + 1)
+    } else {
+        (col as u32 + 1, row as u32 + 1)
+    };
 
-    if encoding == MouseEncoding::Sgr {
+    if matches!(encoding, MouseEncoding::Sgr | MouseEncoding::SgrPixels) {
         let end = if action == MouseAction::Release {
             'm'
         } else {
@@ -669,8 +674,8 @@ mod tests {
                 MouseButton::Left,
                 MouseAction::Press,
                 Mods::default(),
-                4,
-                9,
+                (4, 9),
+                (0, 0),
                 MouseEncoding::Sgr
             )),
             "\x1b[<0;5;10M"
@@ -680,8 +685,8 @@ mod tests {
                 MouseButton::Left,
                 MouseAction::Release,
                 ctrl,
-                4,
-                9,
+                (4, 9),
+                (0, 0),
                 MouseEncoding::Sgr
             )),
             "\x1b[<16;5;10m"
@@ -691,8 +696,8 @@ mod tests {
                 MouseButton::Left,
                 MouseAction::Motion,
                 Mods::default(),
-                0,
-                0,
+                (0, 0),
+                (0, 0),
                 MouseEncoding::Sgr
             )),
             "\x1b[<32;1;1M"
@@ -702,8 +707,8 @@ mod tests {
                 MouseButton::WheelUp,
                 MouseAction::Press,
                 Mods::default(),
-                0,
-                0,
+                (0, 0),
+                (0, 0),
                 MouseEncoding::Sgr
             )),
             "\x1b[<64;1;1M"
@@ -713,8 +718,8 @@ mod tests {
                 MouseButton::Right,
                 MouseAction::Release,
                 Mods::default(),
-                0,
-                0,
+                (0, 0),
+                (0, 0),
                 MouseEncoding::X10
             ),
             Some(vec![0x1b, b'[', b'M', 32 + 3, 33, 33])
@@ -724,8 +729,8 @@ mod tests {
                 MouseButton::Left,
                 MouseAction::Press,
                 Mods::default(),
-                300,
-                0,
+                (300, 0),
+                (0, 0),
                 MouseEncoding::X10
             ),
             None
@@ -735,11 +740,23 @@ mod tests {
                 MouseButton::Middle,
                 MouseAction::Press,
                 Mods::default(),
-                1,
-                2,
+                (1, 2),
+                (0, 0),
                 MouseEncoding::Urxvt
             )),
             "\x1b[33;2;3M"
+        );
+        // 1016: pixels in the pane instead of cells.
+        assert_eq!(
+            s(encode_mouse(
+                MouseButton::Left,
+                MouseAction::Release,
+                Mods::default(),
+                (4, 9),
+                (45, 190),
+                MouseEncoding::SgrPixels
+            )),
+            "\x1b[<0;46;191m"
         );
     }
 

@@ -1,6 +1,7 @@
 //! PTY spawning and I/O.
 
 pub mod integration;
+pub mod terminfo;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -122,10 +123,17 @@ impl Pty {
         cmd.stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave))
-            .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "odango")
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        let (term, terminfo) = terminfo::current();
+        cmd.env("TERM", term);
+        match terminfo {
+            Some(dir) => cmd.env("TERMINFO", dir),
+            // A TERMINFO from odango's own environment (odango started
+            // inside odango) may not have the name we pass.
+            None => cmd.env_remove("TERMINFO"),
+        };
         if let Some(dir) = cwd.filter(|d| d.is_dir()) {
             cmd.current_dir(dir);
         }

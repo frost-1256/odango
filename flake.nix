@@ -106,6 +106,8 @@
                 # モジュールの例 (home-manager の programs.odango.modules.<名前>.source から参照できる)
                 mkdir -p $out/share/odango
                 cp -r ${./examples/modules} $out/share/odango/modules
+                # terminfo (xterm-odango): プロファイルの share/terminfo から見つかるように
+                install -Dm644 ${./crates/odango-pty/terminfo/x/xterm-odango} $out/share/terminfo/x/xterm-odango
               '';
               meta = {
                 description = "A stylish, feature-rich, lightning-fast terminal emulator";

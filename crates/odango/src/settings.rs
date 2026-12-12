@@ -548,6 +548,14 @@ impl App {
             },
             Row {
                 section: "",
+                key: "term",
+                label: "term",
+                kind: Kind::Text,
+                value: Value::Text(config.term.clone()),
+                original: Value::Text(config.term.clone()),
+            },
+            Row {
+                section: "",
                 key: "notify_command_seconds",
                 label: "notify_command_seconds",
                 kind: Kind::Float {
@@ -1694,6 +1702,7 @@ fn describe(key: &str) -> &'static str {
         "custom_shader" => "A Shadertoy-style GLSL file drawn over the whole window.",
         "custom_shader_animation" => "Redraw every frame for shaders that use iTime (costs power).",
         "shell" => "Program for new panes (empty = $SHELL).",
+        "term" => "TERM for new panes: xterm-odango (odango's terminfo) or e.g. xterm-256color.",
         "scroll_lines" => "Lines per mouse wheel step.",
         "cursor_blink" => "Blink the cursor even when the program doesn't ask for it.",
         "cursor_blink_interval_ms" => "Cursor blink interval in milliseconds.",

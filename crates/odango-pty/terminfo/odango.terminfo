@@ -1,0 +1,26 @@
+# odango's terminfo entry: xterm-256color plus the extensions odango has.
+# Compiled copy: crates/odango-pty/terminfo/x/xterm-odango
+#   tic -x -o crates/odango-pty/terminfo crates/odango-pty/terminfo/odango.terminfo
+xterm-odango|odango terminal emulator,
+	Su, Tc, RGB, hs, fullkbd,
+# Styled and colored underlines (SGR 4:n, 58:2::r:g:b).
+	Smulx=\E[4:%p1%dm,
+	Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm,
+# Synchronized output (mode 2026).
+	Sync=\E[?2026%?%p1%{1}%-%tl%eh%;,
+# Cursor shape (DECSCUSR) and color (OSC 12 / 112).
+	Ss=\E[%p1%d q, Se=\E[0 q,
+	Cs=\E]12;%p1%s\007, Cr=\E]112\007,
+# Clipboard (OSC 52).
+	Ms=\E]52;%p1%s;%p2%s\007,
+# Bracketed paste.
+	BD=\E[?2004l, BE=\E[?2004h, PS=\E[200~, PE=\E[201~,
+# Focus events.
+	fd=\E[?1004l, fe=\E[?1004h, kxIN=\E[I, kxOUT=\E[O,
+# Window title as the status line.
+	tsl=\E]2;, fsl=^G, dsl=\E]2;\007,
+# XTVERSION.
+	XR=\E[>0q, xr=\EP>\\|[ -~]+\E\\,
+# Strikethrough.
+	smxx=\E[9m, rmxx=\E[29m,
+	use=xterm-256color,

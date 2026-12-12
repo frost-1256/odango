@@ -19,3 +19,10 @@ end
 function __odango_postexec --on-event fish_postexec
     printf '\e]133;D;%s\a' $status
 end
+
+# Remote hosts do not have odango's terminfo entry: ssh gets the common one.
+if test "$TERM" = xterm-odango; and not functions -q ssh
+    function ssh --wraps ssh
+        TERM=xterm-256color command ssh $argv
+    end
+end

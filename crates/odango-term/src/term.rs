@@ -69,6 +69,8 @@ pub enum MouseEncoding {
     Sgr,
     /// 1015
     Urxvt,
+    /// 1016: SGR with pixel coordinates.
+    SgrPixels,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub struct Modes {
     /// 2027: grapheme cluster widths (emoji presentation selectors and flags
     /// take two cells).
     pub grapheme_clusters: bool,
+    /// 2031: report light / dark changes (`CSI ? 997 ; 1|2 n`). Not in
+    /// snapshots: the reports come from the terminal that runs the program.
+    pub color_scheme_updates: bool,
 }
 
 impl Default for Modes {
@@ -127,6 +132,7 @@ impl Default for Modes {
             cursor_blink: false,
             kitty_keyboard: 0,
             grapheme_clusters: false,
+            color_scheme_updates: false,
         }
     }
 }
@@ -183,6 +189,9 @@ pub(crate) struct State {
     pub(crate) decos: Decos,
     /// Desktop notifications requested with OSC 9 / 777.
     notifications: Vec<Notification>,
+    /// OSC 22 pointer shapes (CSS cursor names), innermost last; empty =
+    /// the terminal's own.
+    pointer_shapes: Vec<String>,
     /// When the running command started (OSC 133;C), until its `D`.
     pub(crate) command_started: Option<std::time::Instant>,
     pub(crate) finished: Vec<crate::shell::CommandFinished>,
@@ -257,6 +266,7 @@ fn save_modes(w: &mut crate::snapshot::W, m: &Modes) {
         MouseEncoding::Utf8 => 1,
         MouseEncoding::Sgr => 2,
         MouseEncoding::Urxvt => 3,
+        MouseEncoding::SgrPixels => 4,
     });
     w.u8(match m.cursor_shape {
         CursorShape::Block => 0,
@@ -284,6 +294,7 @@ fn load_modes(r: &mut crate::snapshot::R) -> Option<Modes> {
         synchronized: b[8],
         cursor_blink: b[9],
         grapheme_clusters: b[10],
+        color_scheme_updates: false,
         mouse: match r.u8()? {
             0 => MouseMode::Off,
             1 => MouseMode::X10,
@@ -297,6 +308,7 @@ fn load_modes(r: &mut crate::snapshot::R) -> Option<Modes> {
             1 => MouseEncoding::Utf8,
             2 => MouseEncoding::Sgr,
             3 => MouseEncoding::Urxvt,
+            4 => MouseEncoding::SgrPixels,
             _ => return None,
         },
         cursor_shape: match r.u8()? {
@@ -472,6 +484,7 @@ impl State {
             zwj_at,
             decos,
             notifications: Vec::new(),
+            pointer_shapes: Vec::new(),
             command_started: None,
             finished: Vec::new(),
             scrolled,
@@ -524,6 +537,7 @@ impl Term {
                 zwj_at: None,
                 decos: Decos::default(),
                 notifications: Vec::new(),
+                pointer_shapes: Vec::new(),
                 command_started: None,
                 finished: Vec::new(),
                 scrolled: 0,
@@ -702,6 +716,12 @@ impl Term {
     }
 
     /// Desktop notifications requested since the last call (OSC 9 / 777).
+    /// The pointer shape the program asked for (OSC 22), as a CSS cursor
+    /// name; `None` = the terminal's own.
+    pub fn pointer_shape(&self) -> Option<&str> {
+        self.state.pointer_shapes.last().map(String::as_str)
+    }
+
     pub fn take_notifications(&mut self) -> Vec<Notification> {
         std::mem::take(&mut self.state.notifications)
     }
@@ -724,10 +744,55 @@ impl Term {
 
     /// The frontend's colors, reported when the application queries a color
     /// it has not set.
+    ///
+    /// With mode 2031 on, a switch between light and dark queues a report
+    /// (`take_responses`): the caller sends it to the program.
     pub fn set_default_colors(&mut self, colors: [[u8; 3]; COLOR_COUNT]) {
+        let dark = self.state.is_dark();
         *self.state.default_colors = colors;
+        if self.state.modes.color_scheme_updates && self.state.is_dark() != dark {
+            self.state.report_color_scheme();
+        }
     }
 }
+
+/// The CSS cursor names OSC 22 accepts (kitty's list).
+const POINTER_SHAPES: &[&str] = &[
+    "alias",
+    "cell",
+    "copy",
+    "crosshair",
+    "default",
+    "e-resize",
+    "ew-resize",
+    "grab",
+    "grabbing",
+    "help",
+    "move",
+    "n-resize",
+    "ne-resize",
+    "nesw-resize",
+    "no-drop",
+    "not-allowed",
+    "ns-resize",
+    "nw-resize",
+    "nwse-resize",
+    "pointer",
+    "progress",
+    "s-resize",
+    "se-resize",
+    "sw-resize",
+    "text",
+    "vertical-text",
+    "w-resize",
+    "wait",
+    "zoom-in",
+    "zoom-out",
+    "col-resize",
+    "row-resize",
+    "all-scroll",
+    "context-menu",
+];
 
 fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|i| i % TAB_WIDTH == 0).collect()
@@ -1342,6 +1407,7 @@ impl State {
             1005 => self.modes.mouse_encoding = encoding(MouseEncoding::Utf8),
             1006 => self.modes.mouse_encoding = encoding(MouseEncoding::Sgr),
             1015 => self.modes.mouse_encoding = encoding(MouseEncoding::Urxvt),
+            1016 => self.modes.mouse_encoding = encoding(MouseEncoding::SgrPixels),
             1048 => {
                 if on {
                     self.saved_cursor = Some(self.cursor);
@@ -1353,6 +1419,7 @@ impl State {
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.synchronized = on,
             2027 => self.modes.grapheme_clusters = on,
+            2031 => self.modes.color_scheme_updates = on,
             _ => {}
         }
     }
@@ -1375,9 +1442,11 @@ impl State {
             1005 => m.mouse_encoding == MouseEncoding::Utf8,
             1006 => m.mouse_encoding == MouseEncoding::Sgr,
             1015 => m.mouse_encoding == MouseEncoding::Urxvt,
+            1016 => m.mouse_encoding == MouseEncoding::SgrPixels,
             2004 => m.bracketed_paste,
             2026 => m.synchronized,
             2027 => m.grapheme_clusters,
+            2031 => m.color_scheme_updates,
             _ => return 0,
         };
         if state { 1 } else { 2 }
@@ -1597,6 +1666,63 @@ impl State {
             self.color_overrides[index] = Some(rgb);
             self.dirty = true;
         }
+    }
+
+    /// OSC 22 (xterm, with kitty's `>` push, `<` pop and `?` query).
+    fn osc_pointer(&mut self, arg: &[u8], terminator: &str) {
+        let Ok(arg) = std::str::from_utf8(arg) else {
+            return;
+        };
+        if let Some(names) = arg.strip_prefix('?') {
+            let answers: Vec<&str> = names
+                .split(',')
+                .map(|n| match n {
+                    "__current__" => self.pointer_shapes.last().map_or("0", String::as_str),
+                    "__default__" | "__grabbed__" => "text",
+                    n if POINTER_SHAPES.contains(&n) => "1",
+                    _ => "0",
+                })
+                .collect();
+            let reply = format!("\x1b]22;{}{terminator}", answers.join(","));
+            self.responses.extend_from_slice(reply.as_bytes());
+            return;
+        }
+        let shape = |n: &str| POINTER_SHAPES.contains(&n).then(|| n.to_owned());
+        if let Some(names) = arg.strip_prefix('>') {
+            for n in names.split(',') {
+                if self.pointer_shapes.len() < 16
+                    && let Some(s) = shape(n)
+                {
+                    self.pointer_shapes.push(s);
+                }
+            }
+        } else if arg.starts_with('<') {
+            self.pointer_shapes.pop();
+        } else {
+            // xterm: set (replacing the stack); empty or `default` resets.
+            self.pointer_shapes.clear();
+            if let Some(s) = shape(arg).filter(|s| s != "default") {
+                self.pointer_shapes.push(s);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Whether the background is dark (the application's OSC 11 color, or
+    /// the frontend's).
+    fn is_dark(&self) -> bool {
+        let [r, g, b] = self.color_overrides[COLOR_BG].unwrap_or(self.default_colors[COLOR_BG]);
+        // Rec. 709 luma.
+        0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32 <= 127.5
+    }
+
+    fn report_color_scheme(&mut self) {
+        let reply = if self.is_dark() {
+            b"\x1b[?997;1n"
+        } else {
+            b"\x1b[?997;2n"
+        };
+        self.responses.extend_from_slice(reply);
     }
 
     fn notify(&mut self, title: String, body: &[u8]) {
@@ -1894,6 +2020,8 @@ impl Handler for State {
                 }
                 _ => {}
             },
+            // Light or dark (contour's color scheme report).
+            ('n', b'?', 0) if args.first() == Some(&996) => self.report_color_scheme(),
             ('p', b'?', b'$') => {
                 // DECRQM (private modes)
                 let mode = args.first().copied().unwrap_or(0);
@@ -1985,6 +2113,7 @@ impl Handler for State {
         match (kind, data.first()) {
             (b'_', Some(b'G')) => self.kitty_graphics(&data[1..]),
             (b'P', _) => self.dcs(data),
+            (b']', _) => self.iterm2(data),
             _ => {}
         }
     }
@@ -2038,6 +2167,7 @@ impl Handler for State {
                 self.dirty = true;
             }
             [b"52", targets, data] => self.osc_clipboard(targets, data),
+            [b"22", shape @ ..] => self.osc_pointer(&shape.join(&b';'), terminator),
             [b"7", url @ ..] => {
                 let url = url.join(&b';');
                 self.cwd = Some(String::from_utf8_lossy(&url).into_owned());
@@ -2500,6 +2630,61 @@ mod tests {
         assert_eq!(t.take_responses(), b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\");
         t.advance(b"\x1b]104\x07");
         assert_eq!(t.color_override(1), None);
+    }
+
+    #[test]
+    fn color_scheme_reports() {
+        let mut t = Term::new(10, 2);
+        let mut colors = xterm_colors();
+        colors[COLOR_BG] = [20, 20, 30];
+        t.set_default_colors(colors);
+        t.advance(b"\x1b[?996n");
+        assert_eq!(t.take_responses(), b"\x1b[?997;1n");
+        // Off: switching says nothing.
+        colors[COLOR_BG] = [250, 250, 240];
+        t.set_default_colors(colors);
+        assert!(t.take_responses().is_empty());
+        t.advance(b"\x1b[?2031h\x1b[?2031$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2031;1$y");
+        colors[COLOR_BG] = [10, 10, 10];
+        t.set_default_colors(colors);
+        assert_eq!(t.take_responses(), b"\x1b[?997;1n");
+        // Same darkness: no report.
+        colors[COLOR_BG] = [30, 0, 0];
+        t.set_default_colors(colors);
+        assert!(t.take_responses().is_empty());
+        colors[COLOR_BG] = [255, 255, 255];
+        t.set_default_colors(colors);
+        assert_eq!(t.take_responses(), b"\x1b[?997;2n");
+    }
+
+    #[test]
+    fn sgr_pixel_mouse_mode() {
+        let mut t = Term::new(10, 2);
+        t.advance(b"\x1b[?1016h");
+        assert_eq!(t.modes().mouse_encoding, MouseEncoding::SgrPixels);
+        t.advance(b"\x1b[?1016$p");
+        assert_eq!(t.take_responses(), b"\x1b[?1016;1$y");
+        t.advance(b"\x1b[?1016l");
+        assert_eq!(t.modes().mouse_encoding, MouseEncoding::X10);
+    }
+
+    #[test]
+    fn osc22_pointer_shapes() {
+        let mut t = Term::new(10, 2);
+        assert_eq!(t.pointer_shape(), None);
+        t.advance(b"\x1b]22;pointer\x07");
+        assert_eq!(t.pointer_shape(), Some("pointer"));
+        t.advance(b"\x1b]22;>wait\x1b\\");
+        assert_eq!(t.pointer_shape(), Some("wait"));
+        t.advance(b"\x1b]22;<\x1b\\");
+        assert_eq!(t.pointer_shape(), Some("pointer"));
+        t.advance(b"\x1b]22;?pointer,bogus,__current__\x1b\\");
+        assert_eq!(t.take_responses(), b"\x1b]22;1,0,pointer\x1b\\");
+        t.advance(b"\x1b]22;bogus\x07");
+        assert_eq!(t.pointer_shape(), None);
+        t.advance(b"\x1b]22;text\x07\x1b]22;\x07");
+        assert_eq!(t.pointer_shape(), None);
     }
 
     #[test]

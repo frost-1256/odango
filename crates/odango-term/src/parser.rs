@@ -539,6 +539,14 @@ impl Parser {
 
     #[inline]
     fn osc_put(&mut self, b: u8) {
+        if b == b';' && self.osc_params == 0 && self.osc == b"1337" {
+            // iTerm2's OSC 1337 carries whole images: collected in bulk
+            // like DCS / APC data, and handed over as string kind `]`.
+            self.state = State::CollectString;
+            self.string_kind = b']';
+            self.string.clear();
+            return;
+        }
         if b == b';' && self.osc_params < MAX_OSC_PARAMS - 1 {
             // Record the end of the current parameter.
             self.osc_bounds[self.osc_params] = self.osc.len();
@@ -570,9 +578,11 @@ impl Parser {
     #[cold]
     #[inline(never)]
     fn collect_string(&mut self, rest: &[u8]) -> usize {
+        // OSC 1337 also ends with BEL.
+        let bel = if self.string_kind == b']' { 0x07 } else { 0x1b };
         let n = rest
             .iter()
-            .position(|&b| matches!(b, 0x1b | 0x18 | 0x1a))
+            .position(|&b| matches!(b, 0x1b | 0x18 | 0x1a) || b == bel)
             .unwrap_or(rest.len());
         if self.string.len() + n > MAX_STRING_BYTES {
             self.string = Vec::new();
@@ -644,7 +654,10 @@ impl Parser {
                     self.string_kind = b;
                     self.string.clear();
                 }
-                b'X' | b'^' => self.state = State::IgnoredString,
+                b'X' | b'^' => {
+                    self.state = State::IgnoredString;
+                    self.string_kind = b;
+                }
                 0x30..=0x7e => {
                     h.esc_dispatch(
                         &self.intermediates[..self.intermediate_len],
@@ -716,7 +729,15 @@ impl Parser {
                 0x00..=0x1f => {}
                 _ => self.osc_put(b),
             },
+            // An OSC 1337 too big to keep still ends with BEL.
+            State::IgnoredString if b == 0x07 && self.string_kind == b']' => {
+                self.state = State::Ground;
+            }
             State::IgnoredString => {}
+            State::CollectString if b == 0x07 && self.string_kind == b']' => {
+                self.string_end(h);
+                self.state = State::Ground;
+            }
             State::CollectString => return self.collect_string(bytes),
         }
         1

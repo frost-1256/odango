@@ -32,3 +32,8 @@ if [[ $- == *i* && -z "${_odango_hooked-}" ]]; then
   fi
   PS0+=$'\e]133;C\a'
 fi
+
+# Remote hosts do not have odango's terminfo entry: ssh gets the common one.
+if [[ "$TERM" == xterm-odango ]] && ! builtin declare -F ssh >/dev/null; then
+  ssh() { TERM=xterm-256color command ssh "$@"; }
+fi

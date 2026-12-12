@@ -41,6 +41,12 @@ programs.odango = {
 例は `examples/modules/` の `git`、`hud`、`rainbow` (虹色のグロー枠、`Ctrl+Alt+R`)、
 `dvd` (跳ねる DVD ロゴ、`Ctrl+Alt+D`)、`boom` (打鍵ごとの爆発、`Ctrl+Alt+E`)。
 
+## TERM
+
+子プロセスには `TERM=xterm-odango` を渡します (terminfo は odango が自分で用意するので、インストールは不要)。
+SSH 先には entry がないことが多いので、シェル統合が `ssh` を `TERM=xterm-256color` で起動します。
+問題があれば設定で `term = "xterm-256color"` にしてください。詳細は `docs/DESIGN.md` §8.22。
+
 ## ライセンス
 
 [GPL-3.0-only](LICENSE)

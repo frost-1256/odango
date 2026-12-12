@@ -11,9 +11,11 @@
 //! another font size than the server's terminal, and must still put the
 //! image over the same cells.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::cell::{Color, Flags};
 use crate::snapshot::{R, W};
@@ -378,6 +380,150 @@ struct Stored {
     /// Kitty virtual placement (`U=1` with `c=`/`r=`): the cells the image
     /// is fitted into for Unicode placeholders. (0, 0) = from the image size.
     virt: (u32, u32),
+    /// Frames after the first (Kitty `a=f`, animated GIFs). Not in
+    /// snapshots: a reattached terminal shows the first frame.
+    anim: Option<Box<Animation>>,
+}
+
+impl Stored {
+    fn bytes(&self) -> usize {
+        self.image.rgba.len()
+            + self
+                .anim
+                .as_ref()
+                .map_or(0, |a| a.frames.iter().map(|f| f.image.rgba.len()).sum())
+    }
+
+    /// The frame to show at `now`.
+    fn frame(&self, now: Instant) -> &Image {
+        match &self.anim {
+            Some(a) => a.image(&self.image, a.frame_at(now).0),
+            None => &self.image,
+        }
+    }
+
+    /// When the frame shown changes next, if it does.
+    fn next_change(&self, now: Instant) -> Option<Instant> {
+        self.anim.as_ref().and_then(|a| a.frame_at(now).1)
+    }
+}
+
+/// Kitty's gap between frames when none is given (ms).
+const DEFAULT_GAP: i32 = 40;
+/// At most this many frames per image.
+const MAX_FRAMES: usize = 2048;
+
+struct Frame {
+    image: Image,
+    /// Milliseconds to show it; 0 or less: skipped.
+    gap: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Play {
+    Stopped,
+    /// Plays to the last frame and waits there for more (`s=2`).
+    Loading,
+    Running,
+}
+
+/// Kitty animation state. Frame 0 is [`Stored::image`].
+struct Animation {
+    /// Frames 1.. (0-based).
+    frames: Vec<Frame>,
+    root_gap: i32,
+    play: Play,
+    /// How many times to play; 0 = forever.
+    loops: u32,
+    /// The frame shown while stopped.
+    current: usize,
+    /// When frame 0 of the first cycle started (while playing).
+    epoch: Instant,
+}
+
+impl Animation {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            root_gap: DEFAULT_GAP,
+            play: Play::Stopped,
+            loops: 0,
+            current: 0,
+            epoch: Instant::now(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.frames.len() + 1
+    }
+
+    fn gap(&self, i: usize) -> u64 {
+        let g = if i == 0 {
+            self.root_gap
+        } else {
+            self.frames[i - 1].gap
+        };
+        g.max(0) as u64
+    }
+
+    fn image<'a>(&'a self, root: &'a Image, i: usize) -> &'a Image {
+        if i == 0 {
+            root
+        } else {
+            &self.frames[i - 1].image
+        }
+    }
+
+    /// Milliseconds from the start of a cycle to frame `i`.
+    fn offset(&self, i: usize) -> u64 {
+        (0..i).map(|j| self.gap(j)).sum()
+    }
+
+    fn total(&self) -> u64 {
+        self.offset(self.len())
+    }
+
+    /// The frame at `now`, and when the next one starts.
+    fn frame_at(&self, now: Instant) -> (usize, Option<Instant>) {
+        let total = self.total();
+        if self.play == Play::Stopped || total == 0 {
+            return (self.current.min(self.len() - 1), None);
+        }
+        let elapsed = now.saturating_duration_since(self.epoch).as_millis() as u64;
+        let last = self.len() - 1;
+        let done = match self.play {
+            Play::Loading => elapsed >= total,
+            _ => self.loops > 0 && elapsed >= total * self.loops as u64,
+        };
+        if done {
+            return (last, None);
+        }
+        let cycle = elapsed / total * total;
+        let mut at = cycle;
+        for i in 0..self.len() {
+            let end = at + self.gap(i);
+            if elapsed < end {
+                return (i, Some(self.epoch + Duration::from_millis(end)));
+            }
+            at = end;
+        }
+        (last, None)
+    }
+
+    /// Make frame `i` the current one (from now on, if playing).
+    fn seek(&mut self, i: usize, now: Instant) {
+        self.current = i.min(self.len() - 1);
+        self.epoch = now - Duration::from_millis(self.offset(self.current));
+    }
+
+    fn set_play(&mut self, play: Play, now: Instant) {
+        if play == self.play {
+            return;
+        }
+        let current = self.frame_at(now).0;
+        self.play = play;
+        self.seek(current, now);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -421,6 +567,11 @@ pub(crate) struct Graphics {
     bytes: usize,
     tick: u64,
     next_sixel: u32,
+    /// When an animated image on screen changes frame next (set by
+    /// `Term::images`).
+    next_frame: Cell<Option<Instant>>,
+    /// An iTerm2 `MultipartFile` being received: its arguments and data.
+    iterm_upload: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Graphics {
@@ -442,6 +593,7 @@ impl Graphics {
                 number,
                 used: self.tick,
                 virt: (0, 0),
+                anim: None,
             },
         );
         self.evict(id);
@@ -455,7 +607,7 @@ impl Graphics {
 
     fn remove_image(&mut self, id: u32, placements: bool) {
         if let Some(s) = self.images.remove(&id) {
-            self.bytes -= s.image.rgba.len();
+            self.bytes -= s.bytes();
         }
         if placements {
             self.placements.retain(|p| p.image != id);
@@ -555,6 +707,7 @@ impl Graphics {
                     // Not saved (keeps the format): placeholders fall back
                     // to the image's own size after a reattach.
                     virt: (0, 0),
+                    anim: None,
                 },
             );
         }
@@ -795,6 +948,141 @@ fn decode_png(data: &[u8]) -> Result<Image, &'static str> {
     Ok(Image::new(w, h, rgba))
 }
 
+/// Draw the `rect` (x, y, w, h) of `src` (width `rect` source image's
+/// width is its row length: `src.len() / 4 / height`) at `at` on `canvas`
+/// (`width` x `height`), blending premultiplied pixels unless `replace`.
+fn compose(
+    canvas: &mut [u8],
+    width: u32,
+    src: &[u8],
+    rect: [u32; 4],
+    at: [u32; 2],
+    height: u32,
+    replace: bool,
+) {
+    let [rx, ry, rw, rh] = rect.map(|v| v as usize);
+    let (w, h) = (width as usize, height as usize);
+    // The source is either a whole frame (`width` wide) or decoded data
+    // exactly `rw` wide starting at 0.
+    let src_w = if rx == 0 && ry == 0 && src.len() == rw * rh * 4 {
+        rw
+    } else {
+        w
+    };
+    let [ax, ay] = at.map(|v| v as usize);
+    for y in 0..rh {
+        let dy = ay + y;
+        if dy >= h {
+            break;
+        }
+        for x in 0..rw {
+            let dx = ax + x;
+            if dx >= w {
+                break;
+            }
+            let Some(s) = src
+                .get(((ry + y) * src_w + rx + x) * 4..)
+                .and_then(|p| p.get(..4))
+            else {
+                continue;
+            };
+            let d = &mut canvas[(dy * w + dx) * 4..][..4];
+            if replace || s[3] == 255 {
+                d.copy_from_slice(s);
+            } else if s[3] != 0 {
+                let k = 255 - s[3] as u32;
+                for i in 0..4 {
+                    d[i] = (s[i] as u32 + (d[i] as u32 * k + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let rgba = decoder.decode().map_err(|_| "EBADJPEG:corrupt JPEG")?;
+    let info = decoder.info().ok_or("EBADJPEG:corrupt JPEG")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    if w == 0 || h == 0 || rgba.len() != w as usize * h as usize * 4 {
+        return Err("EBADJPEG:corrupt JPEG");
+    }
+    Ok(Image::new(w, h, rgba))
+}
+
+/// A GIF's frames, composed on the full canvas, with their delays (ms).
+fn decode_gif(data: &[u8]) -> Result<Vec<Frame>, &'static str> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options
+        .read_info(std::io::Cursor::new(data))
+        .map_err(|_| "EBADGIF:not a GIF")?;
+    let (w, h) = (decoder.width() as usize, decoder.height() as usize);
+    if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
+        return Err("EBADGIF:bad size");
+    }
+    let mut canvas = vec![0u8; w * h * 4];
+    let mut frames = Vec::new();
+    let mut total = 0usize;
+    while let Some(f) = decoder
+        .read_next_frame()
+        .map_err(|_| "EBADGIF:corrupt GIF")?
+    {
+        let previous = (f.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
+        let (fx, fy) = (f.left as usize, f.top as usize);
+        let (fw, fh) = (f.width as usize, f.height as usize);
+        for y in 0..fh.min(h.saturating_sub(fy)) {
+            for x in 0..fw.min(w.saturating_sub(fx)) {
+                let src = &f.buffer[(y * fw + x) * 4..][..4];
+                if src[3] != 0 {
+                    canvas[((fy + y) * w + fx + x) * 4..][..4].copy_from_slice(src);
+                }
+            }
+        }
+        let mut rgba = canvas.clone();
+        premultiply(&mut rgba);
+        total += rgba.len();
+        // Browsers show delays under 20 ms as 100 ms.
+        let gap = match f.delay as i32 * 10 {
+            d if d < 20 => 100,
+            d => d,
+        };
+        frames.push(Frame {
+            image: Image::new(w as u32, h as u32, rgba),
+            gap,
+        });
+        if frames.len() >= MAX_FRAMES || total as u64 > MAX_FILE {
+            break;
+        }
+        match f.dispose {
+            gif::DisposalMethod::Background => {
+                for y in fy..(fy + fh).min(h) {
+                    for x in fx..(fx + fw).min(w) {
+                        canvas[(y * w + x) * 4..][..4].fill(0);
+                    }
+                }
+            }
+            gif::DisposalMethod::Previous => {
+                if let Some(p) = previous {
+                    canvas = p;
+                }
+            }
+            _ => {}
+        }
+    }
+    if frames.is_empty() {
+        return Err("EBADGIF:no frames");
+    }
+    Ok(frames)
+}
+
 /// The pixels of a transmission, by medium (`t=`).
 fn read_medium(cmd: &Command, payload: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     if cmd.medium == b'd' {
@@ -925,7 +1213,7 @@ impl State {
         let cmd = Command::parse(control);
         let mut bytes = Vec::with_capacity(payload.len() / 4 * 3);
         base64_decode(payload, &mut bytes);
-        if cmd.more && matches!(cmd.action, b't' | b'T' | b'q') {
+        if cmd.more && matches!(cmd.action, b't' | b'T' | b'q' | b'f') {
             self.upload = Some(Upload {
                 control: control.to_vec(),
                 data: bytes,
@@ -1023,9 +1311,195 @@ impl State {
                 self.kitty_reply(&cmd, result);
             }
             b'd' => self.kitty_delete(&cmd),
+            b'f' => {
+                let result = self.kitty_frame(&mut cmd, payload);
+                self.kitty_reply(&cmd, result);
+            }
+            b'a' => {
+                let result = self.kitty_animate(&mut cmd);
+                self.kitty_reply(&cmd, result);
+            }
+            b'c' => {
+                let result = self.kitty_compose(&mut cmd);
+                self.kitty_reply(&cmd, result);
+            }
             // Animation (`f`, `a`, `c`) and the rest.
             _ => self.kitty_reply(&cmd, Err("EINVAL:unsupported action")),
         }
+    }
+
+    /// The image a command names (`i=`, else `I=`).
+    fn named_image(&self, cmd: &mut Command) -> Result<u32, &'static str> {
+        let id = if cmd.id != 0 {
+            Some(cmd.id).filter(|id| self.graphics().images.contains_key(id))
+        } else {
+            self.graphics().by_number(cmd.number)
+        };
+        let id = id.ok_or("ENOENT:no such image")?;
+        cmd.id = id;
+        Ok(id)
+    }
+
+    /// `a=f`: a new animation frame, or an edit of one (`r=`).
+    ///
+    /// Keys: `x`,`y` where the data goes, `s`,`v` its size (for raw
+    /// pixels), `c` the frame to start from (else a canvas of color `Y`),
+    /// `X=1` replace instead of blending, `z` the gap in ms.
+    fn kitty_frame(&mut self, cmd: &mut Command, payload: Vec<u8>) -> Result<(), &'static str> {
+        let id = self.named_image(cmd)?;
+        let data = decode(cmd, payload)?;
+        let now = Instant::now();
+        let g = self.graphics_mut();
+        let stored = g.images.get_mut(&id).unwrap();
+        let (w, h) = (stored.image.width, stored.image.height);
+        let anim = stored
+            .anim
+            .get_or_insert_with(|| Box::new(Animation::new()));
+        let frames = anim.len();
+        let edit = cmd.rows as usize;
+        if edit > frames {
+            return Err("ENOENT:no such frame");
+        }
+        if edit == 0 && frames >= MAX_FRAMES {
+            return Err("ENOSPC:too many frames");
+        }
+        let base = cmd.cols as usize;
+        if base > frames {
+            return Err("ENOENT:no such base frame");
+        }
+        let mut canvas: Vec<u8> = if edit > 0 {
+            anim.image(&stored.image, edit - 1).rgba.to_vec()
+        } else if base > 0 {
+            anim.image(&stored.image, base - 1).rgba.to_vec()
+        } else {
+            // `Y`: 0xRRGGBBAA, premultiplied like the pixels.
+            let [r, g2, b, a] = cmd.cell_offset[1].to_be_bytes();
+            let mut px = [r, g2, b, a];
+            premultiply(&mut px);
+            px.repeat(w as usize * h as usize)
+        };
+        compose(
+            &mut canvas,
+            w,
+            &data.rgba,
+            [0, 0, data.width, data.height],
+            [cmd.src[0], cmd.src[1]],
+            h,
+            cmd.cell_offset[0] == 1,
+        );
+        let image = Image::new(w, h, canvas);
+        let added = image.rgba.len();
+        if edit == 1 {
+            let old = std::mem::replace(&mut stored.image, image);
+            g.bytes = g.bytes + added - old.rgba.len();
+            if cmd.z != 0 {
+                anim.root_gap = cmd.z;
+            }
+        } else if edit > 1 {
+            let frame = &mut anim.frames[edit - 2];
+            let old = std::mem::replace(&mut frame.image, image);
+            g.bytes = g.bytes + added - old.rgba.len();
+            if cmd.z != 0 {
+                frame.gap = cmd.z;
+            }
+        } else {
+            // Loading mode that already reached the end goes on from here.
+            if anim.play == Play::Loading && anim.frame_at(now).1.is_none() {
+                let last = anim.len() - 1;
+                anim.frames.push(Frame {
+                    image,
+                    gap: if cmd.z != 0 { cmd.z } else { DEFAULT_GAP },
+                });
+                anim.seek(last + 1, now);
+            } else {
+                anim.frames.push(Frame {
+                    image,
+                    gap: if cmd.z != 0 { cmd.z } else { DEFAULT_GAP },
+                });
+            }
+            g.bytes += added;
+        }
+        g.evict(id);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// `a=a`: control the animation. `s` 1 stop / 2 loading / 3 run, `c`
+    /// the current frame, `r` with `z` a frame's gap, `v` loops (1 =
+    /// forever, n = n - 1 times).
+    fn kitty_animate(&mut self, cmd: &mut Command) -> Result<(), &'static str> {
+        let id = self.named_image(cmd)?;
+        let now = Instant::now();
+        let stored = self.graphics_mut().images.get_mut(&id).unwrap();
+        let anim = stored
+            .anim
+            .get_or_insert_with(|| Box::new(Animation::new()));
+        let current = anim.frame_at(now).0;
+        if cmd.rows > 0 && cmd.z != 0 {
+            match cmd.rows as usize {
+                1 => anim.root_gap = cmd.z,
+                r if r <= anim.len() => anim.frames[r - 2].gap = cmd.z,
+                _ => return Err("ENOENT:no such frame"),
+            }
+            // Keep showing the same frame.
+            anim.seek(current, now);
+        }
+        if cmd.height > 0 {
+            anim.loops = cmd.height - 1;
+            anim.seek(current, now);
+        }
+        if cmd.cols > 0 {
+            anim.seek(cmd.cols as usize - 1, now);
+        }
+        match cmd.width {
+            1 => anim.set_play(Play::Stopped, now),
+            2 => anim.set_play(Play::Loading, now),
+            3 => anim.set_play(Play::Running, now),
+            _ => {}
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// `a=c`: copy a `w`x`h` rectangle at `X`,`Y` of frame `r` onto `x`,`y`
+    /// of frame `c` (`C=1`: replace instead of blending).
+    fn kitty_compose(&mut self, cmd: &mut Command) -> Result<(), &'static str> {
+        let id = self.named_image(cmd)?;
+        let g = self.graphics_mut();
+        let stored = g.images.get_mut(&id).unwrap();
+        let (w, h) = (stored.image.width, stored.image.height);
+        let anim = stored
+            .anim
+            .get_or_insert_with(|| Box::new(Animation::new()));
+        let (src, dst) = (cmd.rows as usize, cmd.cols as usize);
+        if src == 0 || dst == 0 || src > anim.len() || dst > anim.len() {
+            return Err("ENOENT:no such frame");
+        }
+        let source = anim.image(&stored.image, src - 1).clone();
+        let mut canvas = anim.image(&stored.image, dst - 1).rgba.to_vec();
+        let [sx, sy] = cmd.cell_offset;
+        let rw = if cmd.src[2] == 0 { w } else { cmd.src[2] };
+        let rh = if cmd.src[3] == 0 { h } else { cmd.src[3] };
+        if sx.saturating_add(rw) > w || sy.saturating_add(rh) > h {
+            return Err("EINVAL:rectangle outside the frame");
+        }
+        compose(
+            &mut canvas,
+            w,
+            &source.rgba,
+            [sx, sy, rw, rh],
+            [cmd.src[0], cmd.src[1]],
+            h,
+            cmd.keep_cursor,
+        );
+        let image = Image::new(w, h, canvas);
+        if dst == 1 {
+            stored.image = image;
+        } else {
+            anim.frames[dst - 2].image = image;
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// Put image `id` at the cursor.
@@ -1197,13 +1671,47 @@ impl State {
         let Some(image) = sixel::decode(&data[start + 1..], transparent) else {
             return;
         };
+        let (cw, ch) = (self.cell_px.0.max(1) as f32, self.cell_px.1.max(1) as f32);
+        let size = (image.width as f32 / cw, image.height as f32 / ch);
+        self.place_in_cells(image, Vec::new(), size, transparent);
+        // As in xterm: the cursor stays on the image's last text row, at the
+        // column the image started (applications send the newline).
+        self.cursor.wrap_pending = false;
+    }
+
+    /// Put an image into the cells from the cursor on, `size` cells big
+    /// (Sixel, iTerm2): it replaces the text there and, like text, goes
+    /// away where it is written over. `frames` animate it (an animated
+    /// GIF). The cursor ends on the image's last row, at its first column.
+    fn place_in_cells(
+        &mut self,
+        image: Image,
+        frames: Vec<Frame>,
+        (wc, hc): (f32, f32),
+        transparent: bool,
+    ) {
         let g = self.graphics_mut();
         let id = SIXEL_IDS + g.next_sixel % SIXEL_IDS;
         g.next_sixel = g.next_sixel.wrapping_add(1);
         let (w, h) = (image.width, image.height);
         g.insert(id, 0, image);
-        let (cw, ch) = (self.cell_px.0.max(1) as f32, self.cell_px.1.max(1) as f32);
-        let (wc, hc) = (w as f32 / cw, h as f32 / ch);
+        if !frames.is_empty() {
+            let stored = g.images.get_mut(&id).unwrap();
+            let mut anim = Animation::new();
+            let mut frames = frames.into_iter();
+            if let Some(first) = frames.next() {
+                anim.root_gap = first.gap;
+            }
+            anim.frames = frames.collect();
+            anim.play = Play::Running;
+            g.bytes += anim
+                .frames
+                .iter()
+                .map(|f| f.image.rgba.len())
+                .sum::<usize>();
+            stored.anim = Some(Box::new(anim));
+            g.evict(id);
+        }
         let cols = (wc.ceil() as usize).max(1);
         let rows = (hc.ceil() as usize).max(1);
         let col = self.cursor.x;
@@ -1226,8 +1734,8 @@ impl State {
             }
             row.touch(end);
         }
-        // Older Sixel images this one hides completely, or whose cells were
-        // all overwritten since: nothing of them can show any more.
+        // Older images this one hides completely, or whose cells were all
+        // overwritten since: nothing of them can show any more.
         let (line, first) = (self.abs_line(top), self.abs_line(0));
         let rows_on_screen = self.rows;
         let gone: Vec<Placement> = self
@@ -1258,7 +1766,7 @@ impl State {
             .collect();
         let g = self.graphics_mut();
         g.placements.retain(|p| !gone.contains(p));
-        // Sixel images belong to their one placement: without it (deleted,
+        // These images belong to their one placement: without it (deleted,
         // scrolled off, hidden) nothing can show them again.
         let orphans: Vec<u32> = g
             .images
@@ -1281,10 +1789,106 @@ impl State {
             z: -1,
         };
         self.add_placement(placement);
-        // As in xterm: the cursor stays on the image's last text row, at the
-        // column the image started (applications send the newline).
         self.cursor.x = col;
-        self.cursor.wrap_pending = false;
+    }
+
+    /// iTerm2's OSC 1337 (`File=…:<base64>`, or `MultipartFile=…`,
+    /// `FilePart=…`, `FileEnd`): inline PNG, JPEG and GIF images.
+    pub(crate) fn iterm2(&mut self, data: &[u8]) {
+        if let Some(rest) = data.strip_prefix(b"File=") {
+            let colon = rest.iter().position(|&b| b == b':').unwrap_or(rest.len());
+            let mut bytes = Vec::with_capacity(rest.len() / 4 * 3);
+            base64_decode(rest.get(colon + 1..).unwrap_or(&[]), &mut bytes);
+            self.iterm2_file(&rest[..colon], &bytes);
+        } else if let Some(args) = data.strip_prefix(b"MultipartFile=") {
+            self.graphics_mut().iterm_upload = Some((args.to_vec(), Vec::new()));
+        } else if let Some(part) = data.strip_prefix(b"FilePart=") {
+            let g = self.graphics_mut();
+            if let Some((_, bytes)) = &mut g.iterm_upload {
+                base64_decode(part, bytes);
+                if bytes.len() as u64 > MAX_FILE {
+                    g.iterm_upload = None;
+                }
+            }
+        } else if data == b"FileEnd" {
+            if let Some((args, bytes)) = self.graphics_mut().iterm_upload.take() {
+                self.iterm2_file(&args, &bytes);
+            }
+        }
+    }
+
+    fn iterm2_file(&mut self, args: &[u8], data: &[u8]) {
+        let args = String::from_utf8_lossy(args);
+        let arg = |key: &str| {
+            args.split(';')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_owned())
+        };
+        // Not inline: a file download, which a terminal has no business doing.
+        if arg("inline").as_deref() != Some("1") {
+            return;
+        }
+        let decoded = if data.starts_with(b"GIF8") {
+            decode_gif(data).map(|mut frames| {
+                if frames.len() == 1 {
+                    (frames.pop().unwrap().image, Vec::new())
+                } else {
+                    (frames[0].image.clone(), frames)
+                }
+            })
+        } else if data.starts_with(&[0xff, 0xd8]) {
+            decode_jpeg(data).map(|i| (i, Vec::new()))
+        } else {
+            decode_png(data).map(|i| (i, Vec::new()))
+        };
+        let Ok((image, frames)) = decoded else {
+            return;
+        };
+        let (cw, ch) = (self.cell_px.0.max(1) as f32, self.cell_px.1.max(1) as f32);
+        let natural = (image.width as f32 / cw, image.height as f32 / ch);
+        // `N` cells, `Npx`, `N%` of the terminal, `auto`.
+        let length = |v: Option<String>, cell: f32, whole: usize| -> Option<f32> {
+            let v = v?;
+            let n = |s: &str| s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0);
+            if let Some(px) = v.strip_suffix("px") {
+                n(px).map(|p| p / cell)
+            } else if let Some(pct) = v.strip_suffix('%') {
+                n(pct).map(|p| p / 100.0 * whole as f32)
+            } else {
+                n(&v)
+            }
+        };
+        let want_w = length(arg("width"), cw, self.cols);
+        let want_h = length(arg("height"), ch, self.rows);
+        let keep = arg("preserveAspectRatio").as_deref() != Some("0");
+        let (nw, nh) = natural;
+        let size = match (want_w, want_h) {
+            (None, None) => {
+                // As iTerm2: shrunk to the width of the terminal.
+                let s = (self.cols as f32 / nw).min(1.0);
+                (nw * s, nh * s)
+            }
+            (Some(w), None) => (w, if keep { w * nh / nw } else { nh }),
+            (None, Some(h)) => (if keep { h * nw / nh } else { nw }, h),
+            (Some(w), Some(h)) if keep => {
+                let s = (w / nw).min(h / nh);
+                (nw * s, nh * s)
+            }
+            (Some(w), Some(h)) => (w, h),
+        };
+        let size = (
+            size.0.clamp(0.01, MAX_SIDE as f32),
+            size.1.clamp(0.01, MAX_SIDE as f32),
+        );
+        let col = self.cursor.x;
+        self.place_in_cells(image, frames, size, true);
+        if arg("doNotMoveCursor").as_deref() != Some("1") {
+            // As iTerm2: after the image, on its last row.
+            let cols = (size.0.ceil() as usize).max(1);
+            self.cursor.x = (col + cols).min(self.cols - 1);
+            self.cursor.wrap_pending = col + cols >= self.cols;
+        }
     }
 }
 
@@ -1353,6 +1957,13 @@ impl Term {
         let base = s.abs_line(0);
         let first = self.first_line() as i64;
         let offset = self.display_offset() as i64;
+        let now = Instant::now();
+        let mut next_frame: Option<Instant> = None;
+        let mut animated = |stored: &Stored| {
+            if let Some(at) = stored.next_change(now) {
+                next_frame = Some(next_frame.map_or(at, |n| n.min(at)));
+            }
+        };
         // Content line -> row, for lines in the view.
         let row_at = |line: i64| -> Option<&crate::grid::Row> {
             let y = line + offset;
@@ -1367,11 +1978,12 @@ impl Term {
             let Some(stored) = g.images.get(&p.image) else {
                 continue;
             };
+            animated(stored);
             let (iw, ih) = (stored.image.width as f32, stored.image.height as f32);
             let [x, y, w, h] = p.src.map(|v| v as f32);
             if p.image < SIXEL_IDS {
                 out.push(ImageView {
-                    image: &stored.image,
+                    image: stored.frame(now),
                     line: line as isize,
                     col: p.col,
                     rect: p.rect,
@@ -1404,7 +2016,7 @@ impl Term {
                         continue;
                     }
                     out.push(ImageView {
-                        image: &stored.image,
+                        image: stored.frame(now),
                         line: line as isize + r as isize,
                         col: run,
                         rect: [0.0, 0.0, x1 - x0, y1 - y0],
@@ -1425,9 +2037,10 @@ impl Term {
             // colors): same row and id byte, next column.
             let mut left: Option<(Color, Color, u16, Mark, u32)> = None;
             let mut run: Option<(usize, Mark, usize)> = None;
-            let flush = |run: Option<(usize, Mark, usize)>| {
+            let mut flush = |run: Option<(usize, Mark, usize)>| {
                 let (x, m, len) = run?;
                 let stored = g.images.get(&m.id)?;
+                animated(stored);
                 let ([ox, oy, w, h], (bc, br)) = virtual_box(stored, s.cell_px);
                 if m.row >= br || m.col >= bc {
                     return None;
@@ -1441,7 +2054,7 @@ impl Term {
                     return None;
                 }
                 Some(ImageView {
-                    image: &stored.image,
+                    image: stored.frame(now),
                     line,
                     col: x,
                     rect: [x0 - c0, y0 - r0, x1 - x0, y1 - y0],
@@ -1495,8 +2108,15 @@ impl Term {
             }
             out.extend(flush(run.take()));
         }
+        g.next_frame.set(next_frame);
         out.sort_by_key(|v| v.z);
         out
+    }
+
+    /// When an animated image drawn by the last [`Term::images`] shows its
+    /// next frame: draw again then.
+    pub fn next_image_frame(&self) -> Option<Instant> {
+        self.state.graphics().next_frame.get()
     }
 
     /// Size of a cell in pixels, for image placement and size reports.
@@ -1796,6 +2416,145 @@ mod tests {
         assert_eq!(&v.image.rgba[..4], &[128, 0, 0, 128]);
         // The cursor goes after the image, on its last row.
         assert_eq!((t.cursor().x, t.cursor().y), (4, 1));
+    }
+
+    fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, w, h);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let mut writer = e.write_header().unwrap();
+        writer
+            .write_image_data(&rgba.repeat((w * h) as usize))
+            .unwrap();
+        drop(writer);
+        out
+    }
+
+    fn gif(frames: &[[u8; 3]], delay_cs: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let palette: Vec<u8> = frames.concat();
+            let mut e = gif::Encoder::new(&mut out, 4, 4, &palette).unwrap();
+            for (i, _) in frames.iter().enumerate() {
+                let f = gif::Frame {
+                    width: 4,
+                    height: 4,
+                    delay: delay_cs,
+                    buffer: std::borrow::Cow::Owned(vec![i as u8; 16]),
+                    ..Default::default()
+                };
+                e.write_frame(&f).unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn kitty_animation_frames_and_control() {
+        let mut t = term();
+        let red = b64(&[255u8, 0, 0, 255].repeat(4));
+        t.advance(format!("\x1b_Ga=T,f=32,s=2,v=2,i=3,q=2;{red}\x1b\\").as_bytes());
+        // Frame 2: blue on a copy of frame 1, top-left pixel only, 100 ms.
+        let blue = b64(&[0u8, 0, 255, 255]);
+        t.advance(format!("\x1b_Ga=f,i=3,c=1,s=1,v=1,z=100,q=2;{blue}\x1b\\").as_bytes());
+        let g = t.state.graphics();
+        let stored = &g.images[&3];
+        let anim = stored.anim.as_ref().unwrap();
+        assert_eq!(anim.len(), 2);
+        assert_eq!(
+            &anim.frames[0].image.rgba[..8],
+            &[0, 0, 255, 255, 255, 0, 0, 255]
+        );
+        assert_eq!(anim.play, Play::Stopped);
+        // Not playing: frame 1, nothing to wait for.
+        let now = Instant::now();
+        assert_eq!(anim.frame_at(now), (0, None));
+        // Run: 40 ms of frame 1, 100 ms of frame 2, again.
+        t.advance(b"\x1b_Ga=a,i=3,s=3,q=2\x1b\\");
+        let anim = t.state.graphics().images[&3].anim.as_ref().unwrap();
+        let e = anim.epoch;
+        assert_eq!(anim.frame_at(e + Duration::from_millis(10)).0, 0);
+        assert_eq!(anim.frame_at(e + Duration::from_millis(50)).0, 1);
+        assert_eq!(
+            anim.frame_at(e + Duration::from_millis(150)),
+            (0, Some(e + Duration::from_millis(180)))
+        );
+        // Two plays (v=3), then it stays on the last frame.
+        t.advance(b"\x1b_Ga=a,i=3,v=3,c=1,q=2\x1b\\");
+        let anim = t.state.graphics().images[&3].anim.as_ref().unwrap();
+        let e = anim.epoch;
+        assert_eq!(anim.frame_at(e + Duration::from_millis(200)).0, 1);
+        assert_eq!(anim.frame_at(e + Duration::from_millis(281)), (1, None));
+        // Compose frame 2's top-left pixel onto frame 1 at (1, 1).
+        t.advance(b"\x1b_Ga=c,i=3,r=2,c=1,w=1,h=1,x=1,y=1,q=2\x1b\\");
+        let stored = &t.state.graphics().images[&3];
+        assert_eq!(&stored.image.rgba[12..16], &[0, 0, 255, 255]);
+        assert_eq!(&stored.image.rgba[..4], &[255, 0, 0, 255]);
+        // Stop: stays where it is.
+        t.advance(b"\x1b_Ga=a,i=3,s=1,c=2,q=2\x1b\\");
+        let anim = t.state.graphics().images[&3].anim.as_ref().unwrap();
+        assert_eq!(
+            anim.frame_at(Instant::now() + Duration::from_secs(9)),
+            (1, None)
+        );
+        // Unknown frames are errors.
+        t.advance(b"\x1b_Ga=c,i=3,r=7,c=1\x1b\\");
+        assert!(
+            String::from_utf8(t.take_responses())
+                .unwrap()
+                .contains("ENOENT")
+        );
+    }
+
+    #[test]
+    fn iterm2_inline_png() {
+        let mut t = term();
+        let data = b64(&png(20, 40, [0, 255, 0, 255]));
+        // Not inline: ignored.
+        t.advance(format!("\x1b]1337;File=size=1:{data}\x07").as_bytes());
+        assert!(t.images().is_empty());
+        t.advance(format!("ab\x1b]1337;File=inline=1;width=4:{data}\x07").as_bytes());
+        let images = t.images();
+        // 4 cells wide, aspect kept: 20x40 px -> 4x4 cells (10x20 px cells).
+        assert_eq!(images.len(), 4);
+        assert_eq!((images[0].line, images[0].col), (0, 2));
+        assert_eq!(images[0].rect, [0.0, 0.0, 4.0, 1.0]);
+        // After the image, on its last row.
+        assert_eq!((t.cursor().x, t.cursor().y), (6, 3));
+        // Typing over it removes that part, as with Sixel.
+        t.advance(b"\x1b[1;3HXXXX");
+        assert_eq!(t.images().len(), 3);
+        // Multipart, ended with ST.
+        let mut t = term();
+        let (a, b) = data.split_at(8);
+        t.advance(format!("\x1b]1337;MultipartFile=inline=1;height=1\x07\x1b]1337;FilePart={a}\x07\x1b]1337;FilePart={b}\x1b\\\x1b]1337;FileEnd\x07").as_bytes());
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].rect, [0.0, 0.0, 1.0, 1.0]);
+        // Text after a big OSC 1337 is still text.
+        t.advance(b"\r\nok");
+        assert_eq!(t.cursor().x, 2);
+    }
+
+    #[test]
+    fn iterm2_animated_gif() {
+        let mut t = term();
+        let data = b64(&gif(&[[255, 0, 0], [0, 0, 255]], 5));
+        t.advance(format!("\x1b]1337;File=inline=1:{data}\x1b\\").as_bytes());
+        let images = t.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(&images[0].image.rgba[..4], &[255, 0, 0, 255]);
+        assert!(t.next_image_frame().is_some());
+        let g = t.state.graphics();
+        let stored = g.images.values().next().unwrap();
+        let anim = stored.anim.as_ref().unwrap();
+        assert_eq!(
+            (anim.len(), anim.root_gap, anim.play),
+            (2, 50, Play::Running)
+        );
+        let second = stored.frame(anim.epoch + Duration::from_millis(60));
+        assert_eq!(&second.rgba[..4], &[0, 0, 255, 255]);
     }
 
     #[test]

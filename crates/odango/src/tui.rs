@@ -392,6 +392,7 @@ fn set_modes(shown: &mut Option<Modes>, out: &mut String, m: Modes) {
                     MouseEncoding::Utf8 => out.push_str("\x1b[?1005h"),
                     MouseEncoding::Sgr => out.push_str("\x1b[?1006h"),
                     MouseEncoding::Urxvt => out.push_str("\x1b[?1015h"),
+                    MouseEncoding::SgrPixels => out.push_str("\x1b[?1016h"),
                 }
             }
         }

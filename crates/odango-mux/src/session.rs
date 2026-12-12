@@ -744,7 +744,15 @@ impl Server {
                 if let Ok(table) = <[[u8; 3]; odango_term::COLOR_COUNT]>::try_from(colors.clone()) {
                     for pane in self.mux.pane_ids().collect::<Vec<_>>() {
                         if let Some(p) = self.mux.pane(pane) {
-                            p.lock_term().set_default_colors(table);
+                            let report = {
+                                let mut term = p.lock_term();
+                                term.set_default_colors(table);
+                                term.take_responses()
+                            };
+                            // Light / dark reports (mode 2031).
+                            if !report.is_empty() {
+                                p.write(&report);
+                            }
                         }
                     }
                     self.colors = Some(colors);

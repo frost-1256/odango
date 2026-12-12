@@ -6,6 +6,7 @@ mod cli;
 mod clipboard;
 mod clipboard_x11;
 mod copymode;
+mod dnd;
 mod gl;
 mod input;
 mod modules;
@@ -118,6 +119,8 @@ enum UserEvent {
     BackgroundImage(PathBuf, Result<odango_term::Image, String>),
     /// The modules directory read and fingerprinted off the main thread.
     ModulesChecked(Vec<CheckedModule>),
+    /// Files or text dropped on the window (Wayland, see `dnd`).
+    Dropped(dnd::Dropped),
 }
 
 struct App {
@@ -161,6 +164,12 @@ struct Gfx {
     /// Background blur through ext-background-effect-v1 (before `window`:
     /// it uses the window's surface).
     blur: Option<blur::Blur>,
+    /// Drop target on Wayland (winit only does X11's).
+    _dnd: Option<dnd::Dnd>,
+    /// The last OSC 22 shape seen under the pointer (`pane_output`).
+    pointer_shape: Option<String>,
+    /// The animated-image frame time a redraw was requested for.
+    image_frame_asked: Option<Instant>,
     /// [`blur::Blur::new`] was tried (it is only tried once).
     blur_tried: bool,
     window: Window,
@@ -609,6 +618,15 @@ impl App {
 
         window.set_ime_allowed(true);
         window.set_cursor(CursorIcon::Text);
+        let dnd = match (window.display_handle(), window.window_handle()) {
+            (Ok(d), Ok(w)) => {
+                let proxy = self.proxy.clone();
+                dnd::Dnd::new(d.as_raw(), w.as_raw(), move |dropped| {
+                    let _ = proxy.send_event(UserEvent::Dropped(dropped));
+                })
+            }
+            _ => None,
+        };
         if self.trace_startup {
             eprintln!("[odango] font: {}", fonts.primary_path().display());
         }
@@ -625,6 +643,9 @@ impl App {
             context,
             blur: None,
             blur_tried: false,
+            _dnd: dnd,
+            pointer_shape: None,
+            image_frame_asked: None,
             window,
             fonts,
             mux,
@@ -745,7 +766,10 @@ fn font_settings_changed(a: &Config, b: &Config) -> bool {
 }
 
 fn enable_shell_integration(config: &Config) {
-    use odango_mux::integration;
+    use odango_mux::{integration, terminfo};
+    if let Err(e) = terminfo::set(&config.term) {
+        eprintln!("odango: terminfo: {e} (using {})", terminfo::FALLBACK);
+    }
     if config.shell_integration {
         if let Err(e) = integration::enable() {
             eprintln!("odango: shell integration: {e}");
@@ -2123,6 +2147,13 @@ impl Gfx {
         if let Some(since) = self.sync_since {
             next = Some(since + SYNC_TIMEOUT);
         }
+        // Once asked for, the redraw is the pacer's to time.
+        if let Some(at) = self
+            .next_image_frame()
+            .filter(|at| Some(*at) != self.image_frame_asked)
+        {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
         if self.blinking(config) {
             let mut at = self.blink_at + self.blink_interval;
             if self.animations
@@ -2136,6 +2167,14 @@ impl Gfx {
             self.blink_on = true;
         }
         next
+    }
+
+    /// When an animated image in view shows its next frame.
+    fn next_image_frame(&self) -> Option<Instant> {
+        self.visible
+            .iter()
+            .filter_map(|(id, _)| self.mux.pane(*id)?.lock_term().next_image_frame())
+            .min()
     }
 
     /// Restart the blink cycle with the cursor shown (after typing).
@@ -2248,7 +2287,7 @@ impl Gfx {
         if new.custom_shader != old.custom_shader {
             self.set_post_shader(new.custom_shader.as_deref());
         }
-        if new.shell_integration != old.shell_integration {
+        if new.shell_integration != old.shell_integration || new.term != old.term {
             enable_shell_integration(new);
         }
         if new.palette != old.palette {
@@ -2256,7 +2295,16 @@ impl Gfx {
             self.mux.set_default_colors(&colors);
             for id in self.mux.pane_ids().collect::<Vec<_>>() {
                 if let Some(pane) = self.mux.pane(id) {
-                    pane.lock_term().set_default_colors(colors);
+                    let report = {
+                        let mut term = pane.lock_term();
+                        term.set_default_colors(colors);
+                        term.take_responses()
+                    };
+                    // Light / dark reports (mode 2031). A session's server
+                    // sends its own from `SetColors`.
+                    if !report.is_empty() && !self.mux.is_remote() {
+                        pane.write(&report);
+                    }
                 }
             }
         }
@@ -2298,6 +2346,20 @@ impl Gfx {
             pane.lock_term().scroll_to_bottom();
         }
         self.reset_blink();
+    }
+
+    /// Type what was dropped on the window into the active pane, as a
+    /// paste: paths as shell words, text as it is.
+    fn drop_data(&mut self, dropped: dnd::Dropped) {
+        let text = match dropped {
+            dnd::Dropped::Paths(paths) => dnd::shell_words(&paths),
+            dnd::Dropped::Text(text) => text,
+        };
+        let bracketed = self
+            .active()
+            .is_some_and(|p| p.lock_term().modes().bracketed_paste);
+        self.write_input(&input::paste_bytes(&text, bracketed));
+        self.window.focus_window();
     }
 
     fn paste(&mut self, primary: bool) {
@@ -3767,13 +3829,21 @@ impl Gfx {
         if modes.mouse == MouseMode::X10 && action != MouseAction::Press {
             return;
         }
-        let (col, row) = self.mouse.cell;
+        let pixel = self
+            .visible
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map_or((0, 0), |(_, area)| {
+                let x = (self.mouse.pos.0 as f32 - area.x).clamp(0.0, area.w - 1.0);
+                let y = (self.mouse.pos.1 as f32 - area.y).clamp(0.0, area.h - 1.0);
+                (x as u32, y as u32)
+            });
         if let Some(bytes) = input::encode_mouse(
             button,
             action,
             mods_of(self.modifiers),
-            col,
-            row,
+            self.mouse.cell,
+            pixel,
             modes.mouse_encoding,
         ) && let Some(pane) = self.mux.pane(pane)
         {
@@ -3999,9 +4069,16 @@ impl Gfx {
                     Some(g) if g.w <= g.h => CursorIcon::RowResize,
                     Some(_) => CursorIcon::ColResize,
                     None if self.hover.is_some() => CursorIcon::Pointer,
-                    None => CursorIcon::Text,
+                    None => self.app_pointer().unwrap_or(CursorIcon::Text),
                 }
             });
+    }
+
+    /// The pointer shape the program under the pointer asked for (OSC 22).
+    fn app_pointer(&self) -> Option<CursorIcon> {
+        let (id, _, _) = self.hit_test(self.mouse.pos)?;
+        let term = self.mux.pane(id)?.lock_term();
+        term.pointer_shape()?.parse().ok()
     }
 
     fn link_at(&self, pos: (f64, f64)) -> Option<(PaneId, Hover, String)> {
@@ -4183,8 +4260,9 @@ impl Gfx {
         let Some(pane) = self.mux.pane(id) else {
             return;
         };
-        let (notifications, finished, title) = {
+        let (notifications, finished, title, pointer) = {
             let mut term = pane.lock_term();
+            let pointer = term.pointer_shape().map(str::to_owned);
             let n = term.take_notifications();
             let f = term.take_finished_commands();
             let title = if f.is_empty() {
@@ -4192,8 +4270,17 @@ impl Gfx {
             } else {
                 term.title().map(str::to_owned)
             };
-            (n, f, title)
+            (n, f, title, pointer)
         };
+        // OSC 22 while the pointer rests on the pane.
+        if pointer != self.pointer_shape
+            && self
+                .hit_test(self.mouse.pos)
+                .is_some_and(|(p, _, _)| p == id)
+        {
+            self.pointer_shape = pointer;
+            self.update_hover();
+        }
         for c in &finished {
             self.modules.emit(
                 "command_finished",
@@ -4374,6 +4461,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.module_theme(theme);
                 }
             }
+            UserEvent::Dropped(dropped) => gfx.drop_data(dropped),
             UserEvent::ModulesChecked(checked) => {
                 // Unless modules were turned off while they were checked.
                 if self.config.enable_modules {
@@ -4535,6 +4623,10 @@ impl ApplicationHandler<UserEvent> for App {
                 gfx.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => gfx.mouse_moved((position.x, position.y)),
+            // X11 (Wayland drops come through `dnd`): one event per file.
+            WindowEvent::DroppedFile(path) => gfx.drop_data(dnd::Dropped::Paths(vec![
+                path.to_string_lossy().into_owned(),
+            ])),
             WindowEvent::MouseInput { state, button, .. } => {
                 gfx.mouse_button(state, button, &self.config)
             }
@@ -4628,6 +4720,13 @@ impl ApplicationHandler<UserEvent> for App {
             gfx.window.request_redraw();
         }
         if gfx.sync_since.is_some_and(|s| now >= s + SYNC_TIMEOUT) {
+            gfx.window.request_redraw();
+        }
+        if let Some(at) = gfx.next_image_frame()
+            && now >= at
+            && gfx.image_frame_asked != Some(at)
+        {
+            gfx.image_frame_asked = Some(at);
             gfx.window.request_redraw();
         }
         if gfx.blinking(&self.config) && now >= gfx.blink_at + gfx.blink_interval {
