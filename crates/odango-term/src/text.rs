@@ -63,15 +63,23 @@ impl Term {
     /// the previous hard line break to the next hard line break. Trailing
     /// blanks are left out.
     pub fn logical_line(&self, line: isize) -> Option<LineText> {
+        self.logical_line_within(line, isize::MIN..isize::MAX)
+    }
+
+    /// `logical_line`, but only the rows in content lines `bounds` (so a
+    /// line soft-wrapped over thousands of rows costs no more than `bounds`).
+    pub fn logical_line_within(&self, line: isize, bounds: Range<isize>) -> Option<LineText> {
         let s = &self.state;
         s.line(line)?;
         let mut first = line;
-        while s.line(first - 1).is_some_and(|r| r.wrapped) {
+        while first > bounds.start && s.line(first - 1).is_some_and(|r| r.wrapped) {
             first -= 1;
         }
         let mut out = LineText::default();
         let mut l = first;
-        while let Some(row) = s.line(l) {
+        while l < bounds.end
+            && let Some(row) = s.line(l)
+        {
             let end = if !row.wrapped {
                 row.occupied()
             } else if row.cells.last().is_some_and(|c| *c == Cell::default())
@@ -200,6 +208,70 @@ impl Term {
         out
     }
 
+    /// Matches of each of `patterns` in content lines `lines`, as (pattern
+    /// index, first cell, last cell), for highlighting what is on screen.
+    /// Logical lines are searched, but no further than `reach` rows outside
+    /// `lines`. A pattern's capture group `group` (0 = the whole match) is
+    /// what is returned; matches may overlap.
+    pub fn find_styled(
+        &self,
+        lines: Range<isize>,
+        reach: isize,
+        patterns: &[(&regex::Regex, usize)],
+    ) -> Vec<(usize, Point, Point)> {
+        let mut out = Vec::new();
+        if patterns.is_empty() {
+            return out;
+        }
+        let bounds = lines.start.saturating_sub(reach)..lines.end.saturating_add(reach);
+        let mut l = lines.start;
+        let mut locs = Vec::new();
+        while l < lines.end {
+            let Some(line) = self.logical_line_within(l, bounds.clone()) else {
+                l += 1;
+                continue;
+            };
+            let next = line.lines().map_or(l + 1, |(_, last)| last + 1);
+            for (i, (re, group)) in patterns.iter().enumerate() {
+                if *group == 0 {
+                    for m in re.find_iter(&line.text) {
+                        if let Some((a, b)) = line.cells(m.range()) {
+                            out.push((i, a, b));
+                        }
+                    }
+                    continue;
+                }
+                locs.clear();
+                let mut at = 0;
+                let mut slots = re.capture_locations();
+                while at <= line.text.len()
+                    && let Some(m) = re.captures_read_at(&mut slots, &line.text, at)
+                {
+                    if let Some((s, e)) = slots.get(*group) {
+                        locs.push(s..e);
+                    }
+                    at = if m.end() > m.start() {
+                        m.end()
+                    } else {
+                        // Step over the character after an empty match.
+                        line.text[m.end()..]
+                            .chars()
+                            .next()
+                            .map_or(usize::MAX, |c| m.end() + c.len_utf8())
+                    };
+                }
+                for r in locs.drain(..) {
+                    if let Some((a, b)) = line.cells(r) {
+                        out.push((i, a, b));
+                    }
+                }
+            }
+            l = next.max(l + 1);
+        }
+        out.retain(|(_, a, b)| b.line >= lines.start && a.line < lines.end);
+        out
+    }
+
     /// All plain-text URLs in content lines `lines`, by logical line.
     pub fn urls_in(&self, lines: Range<isize>) -> Vec<(String, Point, Point)> {
         let mut out = Vec::new();
@@ -252,6 +324,24 @@ fn trim_url(text: &str, mut r: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_matches_by_pattern_and_group() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"ERROR: x\r\nok\r\nwarn=abcdefghijkl");
+        let err = regex::Regex::new("ERROR").unwrap();
+        let kv = regex::Regex::new("(\\w+)=(\\w+)").unwrap();
+        let found = t.find_styled(0..4, 8, &[(&err, 0), (&kv, 2)]);
+        let p = |line, col| Point { line, col };
+        assert_eq!(found, vec![(0, p(0, 0), p(0, 4)), (1, p(2, 5), p(3, 6))]);
+        // Only line 3 asked for: the match that wraps into it still counts,
+        // the one above does not.
+        let found = t.find_styled(3..4, 8, &[(&err, 0), (&kv, 2)]);
+        assert_eq!(found, vec![(1, p(2, 5), p(3, 6))]);
+        // No reach: the wrapped line is cut at the view.
+        let found = t.find_styled(3..4, 0, &[(&kv, 0)]);
+        assert!(found.is_empty());
+    }
 
     #[test]
     fn logical_lines_join_soft_wraps() {

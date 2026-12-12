@@ -1,0 +1,5 @@
+run = "python3 main.py"
+start = "startup"
+
+[actions]
+toggle = "Highlight output: toggle"

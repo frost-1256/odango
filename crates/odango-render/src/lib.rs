@@ -181,6 +181,7 @@ struct RowCache {
     valid: bool,
     key: RowKey,
     highlights: Vec<(std::ops::Range<usize>, bool)>,
+    marks: Vec<(std::ops::Range<usize>, MarkStyle)>,
     /// The row's `Row::version` when it was built.
     version: u64,
     bg: Vec<Instance>,
@@ -235,6 +236,41 @@ pub struct PaneView<'a> {
     pub hover: Hover,
     /// Search matches to highlight, in content coordinates.
     pub highlights: &'a [Highlight],
+    /// Text restyled by modules (under search matches and the selection),
+    /// in content coordinates. Later marks win where they set the same
+    /// thing.
+    pub marks: &'a [Mark],
+}
+
+/// A run of cells drawn in another style, first to last cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub start: Point,
+    pub end: Point,
+    pub style: MarkStyle,
+}
+
+/// What a mark changes; `None` / `false` leaves the cell's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarkStyle {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl MarkStyle {
+    /// `self` with what `over` sets on top.
+    fn and(self, over: &Self) -> Self {
+        Self {
+            fg: over.fg.or(self.fg),
+            bg: over.bg.or(self.bg),
+            bold: self.bold || over.bold,
+            italic: self.italic || over.italic,
+            underline: self.underline || over.underline,
+        }
+    }
 }
 
 /// A highlighted run of cells (a search match), first to last cell.
@@ -645,6 +681,12 @@ impl Renderer {
             .collect();
         let match_bg = mix_rgb(palette.background, palette.ansi[3], 0.35);
         let mut row_highlights: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let marks: Vec<&Mark> = pane
+            .marks
+            .iter()
+            .filter(|h| h.end.line >= top - 1 && h.start.line <= bottom + 1)
+            .collect();
+        let mut row_marks: Vec<(std::ops::Range<usize>, MarkStyle)> = Vec::new();
         let ligatures = fonts.has_ligatures();
         let mut run_glyphs: Vec<Option<Option<u16>>> = Vec::new();
         let mut run_text = String::new();
@@ -723,6 +765,18 @@ impl Renderer {
                     row_highlights.push((from..to, h.current));
                 }
             }
+            row_marks.clear();
+            for h in &marks {
+                if (h.start.line..=h.end.line).contains(&line) {
+                    let from = if line == h.start.line { h.start.col } else { 0 };
+                    let to = if line == h.end.line {
+                        h.end.col + 1
+                    } else {
+                        row.cells.len()
+                    };
+                    row_marks.push((from..to, h.style));
+                }
+            }
             let hover_cols = pane.hover.span_cols(line, row.cells.len());
             let end = if skip_blank {
                 let mut end = row.occupied().max(hover_cols.end);
@@ -733,6 +787,9 @@ impl Renderer {
                     end = end.max(r.end);
                 }
                 for (r, _) in &row_highlights {
+                    end = end.max(r.end);
+                }
+                for (r, _) in &row_marks {
                     end = end.max(r.end);
                 }
                 end.min(row.cells.len())
@@ -753,6 +810,7 @@ impl Renderer {
                 && c.valid
                 && c.key == key
                 && c.highlights == row_highlights
+                && c.marks == row_marks
                 && c.version == row.version()
             {
                 if self.slots_on {
@@ -787,6 +845,14 @@ impl Renderer {
                 };
 
                 let (mut fg, mut bg) = colors.resolve(cell.fg, cell.bg, cell.flags);
+                let mut mark = MarkStyle::default();
+                for (r, style) in &row_marks {
+                    if r.contains(&x) {
+                        mark = mark.and(style);
+                    }
+                }
+                fg = mark.fg.unwrap_or(fg);
+                bg = mark.bg.unwrap_or(bg);
                 if let Some((_, current)) = row_highlights.iter().find(|(r, _)| r.contains(&x)) {
                     if *current {
                         bg = palette.ansi[3];
@@ -840,7 +906,8 @@ impl Renderer {
                         _ => fg,
                     };
                     self.push_underline(cell.flags.underline_style(), px, py, cw * span, &m, color);
-                } else if hover_cols.contains(&x)
+                } else if mark.underline
+                    || hover_cols.contains(&x)
                     || (pane.hover.link != 0 && term.link_id(cell) == pane.hover.link)
                 {
                     self.push_underline(UnderlineStyle::Single, px, py, cw * span, &m, fg);
@@ -860,8 +927,8 @@ impl Renderer {
                     continue;
                 }
                 let bold = Style::new(
-                    cell.flags.contains(Flags::BOLD),
-                    cell.flags.contains(Flags::ITALIC),
+                    cell.flags.contains(Flags::BOLD) || mark.bold,
+                    cell.flags.contains(Flags::ITALIC) || mark.italic,
                 );
                 if let Some(Some(over)) = run_glyphs.get(x).filter(|_| ligatures) {
                     // Shaped (ligature / contextual alternate); `None` = part
@@ -963,6 +1030,7 @@ impl Renderer {
             });
             c.key = key;
             c.highlights.clone_from(&row_highlights);
+            c.marks.clone_from(&row_marks);
             c.version = row.version();
             c.bg.clear();
             c.bg.extend_from_slice(&self.backgrounds[row_bg..]);

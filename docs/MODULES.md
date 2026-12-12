@@ -1,9 +1,9 @@
 # odango module spec (for agents writing modules)
 
 A self-contained reference for writing an odango module. Everything here
-matches the implementation (`crates/odango/src/modules.rs`, `overlay.rs`,
+matches the implementation (`crates/odango/src/modules.rs`, `overlay.rs`, `marks.rs`,
 `main.rs` `module_command`); the design notes are `docs/DESIGN.md` §8.11,
-§8.15, §8.16. Protocol version: **3**.
+§8.15, §8.16, §8.26. Protocol version: **3**.
 
 ## TL;DR
 
@@ -168,6 +168,8 @@ exits. `cwd` defaults to the focused pane's directory.
 | `notify` | `title` (default: module name), `body` | null. Desktop notification. |
 | `draw` | see [Drawing](#drawing) | null |
 | `clear` | `layer` (omit: all of this module's layers) | null |
+| `highlight` | see [Highlighting output](#highlighting-output) | null |
+| `unhighlight` | `name` (omit: all of this module's highlight sets) | null |
 | `theme` | `name` (a theme name; null or `""` restores the config's colors) | null. Temporary; a config reload also restores. |
 | `set_clipboard` | `text`, `which` (`"clipboard"` default / `"primary"`) | null |
 
@@ -245,6 +247,54 @@ area, not the focused pane; use `"bounds": "window"` to reach the window
 edge. Pass `"pane": <id>` from `action` / `focus_changed` / `list` to stick
 to a pane.)
 
+## Highlighting output
+
+Restyle text that programs print by giving odango **rules once**; odango
+matches them against what is on screen every time a visible row changes.
+The module is not in the output path: it never sees the bytes and cannot
+slow them down, and the text and colors in the terminal are not changed
+(copying, search and `capture` see the original).
+
+```json
+{"cmd": "highlight", "name": "errors", "pane": 3, "rules": [
+  {"pattern": "\\b(ERROR|FAIL(ED)?)\\b", "fg": "#ff5f5f", "bold": true},
+  {"pattern": "\\bwarn(ing)?\\b", "ignore_case": true, "fg": 3},
+  {"pattern": "(\\w+)=", "group": 1, "fg": "cursor", "underline": true}
+]}
+```
+
+- `name`: the rule set, default `"default"`. Sending a set with the same
+  name **replaces** it; an empty or missing `rules` removes it. At most 16
+  sets per module, 64 rules per set.
+- `pane`: only that pane. Omit for every pane (including ones opened later).
+- Rule fields:
+
+| Field | Meaning |
+| --- | --- |
+| `pattern` | Rust `regex` syntax (no look-around or back-references). Required. |
+| `ignore_case` | `true` for case-insensitive (or `(?i)` in the pattern). |
+| `group` | Style only this capture group: a number or a `(?P<name>…)` name. Default 0 (the whole match). |
+| `fg`, `bg` | Colors as in [Items](#items). Omit to keep the cell's own. |
+| `bold`, `italic`, `underline` | `true` to add. |
+
+  A rule must change something (a color or a flag). A bad pattern rejects
+  the whole command with an error such as `"rules[1]: regex parse error…"`
+  (send an `id` to get it as a reply).
+- Matching is per **logical line** (soft-wrapped rows joined), so a match
+  can span a wrap. Lines are not joined across hard line breaks; `^` / `$`
+  are the start / end of the logical line.
+- Where rules overlap, later sets and later rules win for the colors they
+  set; flags add up. Search matches, the selection and the cursor draw over
+  highlights.
+- Highlights follow scrolling and theme changes (named colors follow the
+  theme) and go away when the module stops.
+- Cost: only the rows on screen are matched, and only again when one of
+  them changed. Dozens of simple rules are fine; avoid patterns that are
+  slow on long lines.
+
+`examples/modules/hilite` highlights errors, warnings, paths and numbers,
+with an action to toggle it.
+
 ## Patterns
 
 - **Request / response**: send `{"cmd": "list", "id": "l1"}`, continue the
@@ -274,7 +324,9 @@ to a pane.)
 ## Limits (what modules cannot do)
 
 - Intercept or rewrite keys or program output before they are handled
-  (events are notifications after the fact).
+  (events are notifications after the fact). Output can only be
+  **restyled** on screen, by rules (see `highlight`); its text cannot be
+  changed.
 - Take input inside drawn layers (no clicks, no focus).
 - Run without the user's consent (`enable_modules` + per-module approval).
 - Rely on files outside the module directory being checked: the approval

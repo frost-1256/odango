@@ -9,6 +9,7 @@ mod copymode;
 mod dnd;
 mod gl;
 mod input;
+mod marks;
 mod modules;
 mod overlay;
 mod palette;
@@ -292,6 +293,8 @@ struct Gfx {
     module_status: Vec<(usize, String)>,
     /// What modules draw (`draw`), in drawing order.
     module_layers: Vec<overlay::Layer>,
+    /// Output highlighting rules from modules.
+    module_marks: marks::Marks,
     toasts: Vec<overlay::Toast>,
     /// Keys modules bound at run time: (key, module, action).
     module_keys: Vec<(KeyCombo, usize, String)>,
@@ -769,6 +772,7 @@ impl App {
             modules,
             module_status: Vec::new(),
             module_layers: Vec::new(),
+            module_marks: marks::Marks::default(),
             toasts: Vec::new(),
             module_keys: Vec::new(),
             module_titles: HashMap::new(),
@@ -1660,6 +1664,7 @@ impl Gfx {
                 copy,
                 module_status,
                 module_layers,
+                module_marks,
                 toasts,
                 ..
             } = self;
@@ -1819,7 +1824,17 @@ impl Gfx {
                     .chain(matches)
                 })
                 .collect();
-            for (id, guard) in guards.iter_mut() {
+            let pane_marks: Vec<Vec<odango_render::Mark>> = if module_marks.is_empty() {
+                Vec::new()
+            } else {
+                let marks = guards
+                    .iter()
+                    .map(|(id, term)| module_marks.marks(*id, term, palette))
+                    .collect();
+                module_marks.sweep();
+                marks
+            };
+            for (i, (id, guard)) in guards.iter_mut().enumerate() {
                 let Some(area) = visible.iter().find(|(pid, _)| pid == id).map(|v| v.1) else {
                     continue;
                 };
@@ -1909,6 +1924,7 @@ impl Gfx {
                     } else {
                         &[]
                     },
+                    marks: pane_marks.get(i).map_or(&[], Vec::as_slice),
                 });
             }
             // What modules draw: over the panes, under the dialogs.
@@ -2651,6 +2667,9 @@ impl Gfx {
             self.module_layers.retain(|l| l.module != index);
             self.toasts.retain(|t| t.module != index);
             self.module_titles.retain(|_, (i, _)| *i != index);
+            if self.module_marks.clear(index, None) {
+                self.window.request_redraw();
+            }
             let after = self.module_status.len()
                 + self.module_layers.len()
                 + self.toasts.len()
@@ -2834,6 +2853,23 @@ impl Gfx {
                 self.module_layers
                     .retain(|l| l.module != index || layer.is_some_and(|n| n != l.name));
                 self.window.request_redraw();
+                Ok(Value::Null)
+            }
+            "highlight" => {
+                let name = str_of("name").unwrap_or("default");
+                let rules = marks::parse_rules(m.get("rules"))?;
+                let pane = match m.get("pane") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(pane()?),
+                };
+                self.module_marks.set(index, name, pane, rules)?;
+                self.window.request_redraw();
+                Ok(Value::Null)
+            }
+            "unhighlight" => {
+                if self.module_marks.clear(index, str_of("name")) {
+                    self.window.request_redraw();
+                }
                 Ok(Value::Null)
             }
             "toast" => {
@@ -3141,6 +3177,7 @@ impl Gfx {
         }
         self.module_status.clear();
         self.module_layers.clear();
+        self.module_marks.clear_all();
         self.toasts.clear();
         self.module_titles.clear();
         self.module_keys.clear();

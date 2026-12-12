@@ -74,7 +74,7 @@ impl Anchor {
 /// A color as a module gives it: resolved against the palette when drawn,
 /// so a theme change recolors what modules drew.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Color {
+pub enum Color {
     Rgb(Rgb),
     Indexed(u8),
     Foreground,
@@ -84,7 +84,7 @@ enum Color {
 }
 
 impl Color {
-    fn parse(v: &Value) -> Option<Self> {
+    pub fn parse(v: &Value) -> Option<Self> {
         if let Some(n) = v.as_u64() {
             return u8::try_from(n).ok().map(Self::Indexed);
         }
@@ -109,7 +109,7 @@ impl Color {
         })
     }
 
-    fn resolve(self, p: &Palette) -> Rgb {
+    pub fn resolve(self, p: &Palette) -> Rgb {
         match self {
             Self::Rgb(c) => c,
             Self::Indexed(i) => p.indexed(i),
